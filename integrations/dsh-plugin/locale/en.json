@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "TaskbarPulse notify",
+    "description": "Pushes the outcome of every DeepSeek Harness turn to the TaskbarPulse taskbar panel, so finished conversations light up the AI badge and can be reopened with one click."
+  }
+}

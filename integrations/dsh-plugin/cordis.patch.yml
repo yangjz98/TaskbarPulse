@@ -1,0 +1,7 @@
+# TaskbarPulse 通知：把 DSH 每轮对话的结束事件投递到任务栏面板。
+- insert:
+    - id: taskbarpulse-notify
+      name: '@local/taskbarpulse-notify'
+      config:
+        enabled: true
+        notifyOnCancel: true

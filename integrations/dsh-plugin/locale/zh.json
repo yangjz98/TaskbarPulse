@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "TaskbarPulse 完成通知",
+    "description": "把 DeepSeek Harness 每一轮对话的完成结果推送到 TaskbarPulse 任务栏面板：跑完之后面板上会亮起 AI 角标并弹出气泡，点一下就回到那次对话。"
+  }
+}

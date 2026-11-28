@@ -54,43 +54,56 @@ public sealed record TaskbarSnapshot(
     /// 由 MainWindow 用 LayoutTransform 旋转 —— 这样按钮和文字不会歪。
     /// </summary>
     public NativeMethods.RECT ToPanelDockRect(int panelLength, int panelThickness)
+        => ToPanelDockRect(panelLength, panelThickness, 0, 0);
+
+    /// <summary>
+    /// 带内边距的版本：<paramref name="leadPx"/> 是任务栏起端已被占用的宽度
+    /// （开始按钮/搜索框），<paramref name="gapPx"/> 是面板与它们之间留的空隙。
+    /// 面板会被夹在「起端占用 + 空隙」到「任务栏末端 - 空隙」之间，
+    /// 因此**永远不会压住开始按钮**，任务栏中段图标再多也不会重叠。
+    /// </summary>
+    public NativeMethods.RECT ToPanelDockRect(int panelLength, int panelThickness, int leadPx, int gapPx)
     {
         var thickness = panelThickness > 0 ? panelThickness : Thickness;
+        var start = Math.Max(0, leadPx) + Math.Max(0, gapPx);
+        var alongSpan = IsVertical ? TaskbarRect.Height : TaskbarRect.Width;
+        var length = Math.Max(24, Math.Min(panelLength, Math.Max(24, alongSpan - start - Math.Max(0, gapPx))));
+
         return Edge switch
         {
             TaskbarEdge.Top => new NativeMethods.RECT
             {
-                Left = TaskbarRect.Left,
+                Left = TaskbarRect.Left + start,
                 Top = TaskbarRect.Top,
-                Right = TaskbarRect.Left + panelLength,
+                Right = TaskbarRect.Left + start + length,
                 Bottom = TaskbarRect.Top + thickness,
             },
             TaskbarEdge.Bottom => new NativeMethods.RECT
             {
-                Left = TaskbarRect.Left,
+                Left = TaskbarRect.Left + start,
                 Top = TaskbarRect.Bottom - thickness,
-                Right = TaskbarRect.Left + panelLength,
+                Right = TaskbarRect.Left + start + length,
                 Bottom = TaskbarRect.Bottom,
             },
             TaskbarEdge.Left => new NativeMethods.RECT
             {
                 Left = TaskbarRect.Left,
-                Top = TaskbarRect.Top,
+                Top = TaskbarRect.Top + start,
                 Right = TaskbarRect.Left + thickness,
-                Bottom = TaskbarRect.Top + panelLength,
+                Bottom = TaskbarRect.Top + start + length,
             },
             TaskbarEdge.Right => new NativeMethods.RECT
             {
                 Left = TaskbarRect.Right - thickness,
-                Top = TaskbarRect.Top,
+                Top = TaskbarRect.Top + start,
                 Right = TaskbarRect.Right,
-                Bottom = TaskbarRect.Top + panelLength,
+                Bottom = TaskbarRect.Top + start + length,
             },
             _ => new NativeMethods.RECT
             {
-                Left = TaskbarRect.Left,
+                Left = TaskbarRect.Left + start,
                 Top = TaskbarRect.Top,
-                Right = TaskbarRect.Left + panelLength,
+                Right = TaskbarRect.Left + start + length,
                 Bottom = TaskbarRect.Top + thickness,
             },
         };

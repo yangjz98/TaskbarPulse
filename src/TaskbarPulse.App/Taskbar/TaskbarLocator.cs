@@ -71,6 +71,147 @@ public static class TaskbarLocator
             device);
     }
 
+    /// <summary>
+    /// 量出任务栏上「已经被占用」的起端宽度：开始按钮、搜索框、任务视图这些
+    /// 由 explorer 自己画的部分。
+    ///
+    /// 为什么要量：Win11 把开始按钮放在任务栏**左中**（居中图标模式下它不是从 x=0 开始），
+    /// 面板如果死板地从 x=0 铺开，就会和开始按钮叠在一起 —— 用户报的就是这个问题。
+    /// 所以这里去找 explorer 放在任务栏里的子窗口（`Start`、`TrayDummySearchControl`、
+    /// `ReBarWindow32` 等），取它们最靠前的那条边作为面板的起点。
+    ///
+    /// 找不到子窗口时返回 0，调用方回退到「贴任务栏起端」的默认行为。
+    /// </summary>
+    public static int MeasureOccupiedLead(nint taskbarHandle, TaskbarSnapshot snapshot)
+    {
+        if (taskbarHandle == nint.Zero || !snapshot.IsValid)
+        {
+            return 0;
+        }
+
+        var origin = snapshot.Edge switch
+        {
+            TaskbarEdge.Left => snapshot.TaskbarRect.Left,
+            _ => snapshot.TaskbarRect.Left,
+        };
+        var verticalOrigin = snapshot.TaskbarRect.Top;
+
+        var nearest = int.MaxValue;
+        var child = NativeMethods.GetWindow(taskbarHandle, NativeMethods.GW_CHILD);
+        while (child != nint.Zero)
+        {
+            if (NativeMethods.IsWindowVisible(child) &&
+                NativeMethods.GetWindowRect(child, out var rect))
+            {
+                // 内容宿主窗口是整条任务栏大小，不参与占位计算。
+                if (rect.Width > 0 && rect.Height > 0 &&
+                    !(rect.Width >= snapshot.TaskbarRect.Width - 4 && rect.Height >= snapshot.TaskbarRect.Height - 4))
+                {
+                    var lead = snapshot.IsVertical ? rect.Top - verticalOrigin : rect.Left - origin;
+                    if (lead >= 0 && lead < nearest)
+                    {
+                        nearest = lead;
+                    }
+                }
+            }
+
+            child = NativeMethods.GetWindow(child, NativeMethods.GW_HWNDNEXT);
+        }
+
+        return nearest == int.MaxValue ? 0 : nearest;
+    }
+
+    /// <summary>
+    /// 量出任务栏**中间那一段内容**（开始按钮、搜索框、应用图标区）在沿任务栏方向上
+    /// 占据的起始位置，用来给面板「卡上限」。
+    ///
+    /// 只取起点不取终点，是因为右上角的托盘区（`TrayNotifyWnd`）永远存在，
+    /// 取终点会把整条任务栏都算成占用区。起点之后到托盘之前才是真正的图标区。
+    ///
+    /// 注意 `Windows.UI.Core.CoreWindow`：它是 XAML 内容的承载窗口，Win11 上经常
+    /// 以 0,0-52428,52428 这种「由内容撑满」的尺寸挂着，绝对矩形毫无意义，
+    /// 必须用**客户区**算（真实客户区就是任务栏宽度），所以这里只用客户区做判断。
+    ///
+    /// 为什么不用「把任务栏内容推走」的做法：试过 SetWindowPos 挪 `ReBarWindow32`，
+    /// 单次能挪动，但 explorer 每次重排都会弹回原位，用户看到的是一跳一跳；
+    /// 而且开始按钮和图标是同一条 XAML 合成宿主画的，挪子窗口也挪不齐。
+    /// 所以改成**面板让位**：面板从起端开始长，长度上限是中间内容区的最左边界。
+    /// </summary>
+    /// <returns>内容区起点（屏幕物理像素）；找不到可识别的子窗口时返回 null。</returns>
+    public static int? MeasureContentLead(nint taskbarHandle, TaskbarSnapshot snapshot)
+    {
+        if (taskbarHandle == nint.Zero || !snapshot.IsValid)
+        {
+            return null;
+        }
+
+        var axisOrigin = snapshot.IsVertical ? snapshot.TaskbarRect.Top : snapshot.TaskbarRect.Left;
+        var axisLimit = snapshot.IsVertical ? snapshot.TaskbarRect.Bottom : snapshot.TaskbarRect.Right;
+        var axisThickness = snapshot.IsVertical ? snapshot.TaskbarRect.Width : snapshot.TaskbarRect.Height;
+
+        var lead = int.MaxValue;
+
+        var child = NativeMethods.GetWindow(taskbarHandle, NativeMethods.GW_CHILD);
+        while (child != nint.Zero)
+        {
+            if (NativeMethods.IsWindowVisible(child) &&
+                NativeMethods.GetWindowRect(child, out var rect) &&
+                NativeMethods.GetClientRect(child, out var client) &&
+                client.Width > 0 && client.Height > 0)
+            {
+                // 用客户区判断"这条窗口是不是内容宿主"：外框矩形可能是虚拟化的大数。
+                var childThickness = snapshot.IsVertical ? client.Width : client.Height;
+                var childSpan = snapshot.IsVertical ? client.Height : client.Width;
+                var isHost = childSpan >= axisThickness * 20;
+
+                // 太薄的是任务栏边框/阴影，不是内容。
+                if (!isHost && childThickness > axisThickness / 3)
+                {
+                    var childStart = snapshot.IsVertical ? rect.Top : rect.Left;
+                    var childEnd = snapshot.IsVertical ? rect.Bottom : rect.Right;
+                    if (childStart >= axisOrigin - 2 && childEnd <= axisLimit + 2 && childStart < lead)
+                    {
+                        lead = childStart;
+                    }
+                }
+            }
+
+            child = NativeMethods.GetWindow(child, NativeMethods.GW_HWNDNEXT);
+        }
+
+        return lead == int.MaxValue ? null : lead;
+    }
+
+    /// <summary>
+    /// 当前任务栏是否使用「图标居中」布局（Win11 默认）。
+    ///
+    /// 为什么要区分：居中对齐开始按钮时，任务栏左侧是一大片空白，
+    /// 面板之所以能安稳贴在最左端（复刻天气挂件的位置），靠的就是这片空白。
+    /// 而开始/图标靠左布局（`TaskbarAl = 0`）时，图标直接从起端开始排，
+    /// 面板没有任何空位 —— 这时再贴左就会压住第一个图标。
+    /// 读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced`
+    /// 的 `TaskbarAl`（1 = 居中，0 或缺失 = 靠左）。
+    /// </summary>
+    public static bool IsCenterAligned()
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
+            var value = key?.GetValue("TaskbarAl");
+            return value switch
+            {
+                int i => i != 0,
+                _ => true,
+            };
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"读取 TaskbarAl 失败：{ex.Message}");
+            return true;
+        }
+    }
+
     /// <summary>根据任务栏矩形相对显示器边界的位置推断停靠边。</summary>
     public static TaskbarEdge DetectEdge(NativeMethods.RECT taskbar, NativeMethods.RECT monitor)
     {
