@@ -141,6 +141,24 @@ public sealed class TaskbarIcon : IDisposable
 
     private static System.Drawing.Icon? LoadIcon()
     {
+        // 优先用打包进程序集的 app.ico，并按托盘实际像素尺寸取帧。
+        // 走 ExtractAssociatedIcon 只能拿到 32x32，缩到 16 会糊；
+        // 而且自定义 ico 里 20px 那帧是专门为 125% 缩放调的。
+        try
+        {
+            var resource = System.Windows.Application.GetResourceStream(
+                new Uri("pack://application:,,,/Assets/app.ico"));
+            if (resource is not null)
+            {
+                using var stream = resource.Stream;
+                return new System.Drawing.Icon(stream, new System.Drawing.Size(20, 20));
+            }
+        }
+        catch
+        {
+            // 资源取不到就退回 exe 自带图标。
+        }
+
         try
         {
             var exe = Environment.ProcessPath;

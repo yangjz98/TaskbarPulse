@@ -115,4 +115,43 @@ public sealed record TaskbarSnapshot(
         var rect = TaskbarRect;
         return ((long)rect.Left << 48) ^ ((long)rect.Top << 32) ^ ((long)rect.Right << 16) ^ (long)rect.Bottom ^ ((long)Edge << 56);
     }
+
+    /// <summary>
+    /// 面板挂成任务栏子窗口后要用的**客户区坐标**矩形。
+    ///
+    /// 屏幕坐标的 <see cref="ToPanelDockRect(int,int,int,int)"/> 不能直接给子窗口用：
+    /// 子窗口的坐标是相对父窗口客户区原点的，而任务栏窗口的客户区原点通常在
+    /// 屏幕左上角（顶部/左侧任务栏），底部/右侧任务栏则要减掉偏移。
+    /// 这里统一按「面板相对任务栏窗口左上角」来算，横向任务栏贴左边、竖向任务栏贴顶部。
+    /// </summary>
+    public NativeMethods.RECT ToPanelClientRect(int panelLength, int panelThickness, int leadPx, int gapPx, int endInsetPx = 0)
+    {
+        var thickness = panelThickness > 0 ? panelThickness : Thickness;
+        var start = Math.Max(0, leadPx) + Math.Max(0, gapPx);
+        var endInset = Math.Max(0, endInsetPx);
+        var alongSpan = IsVertical ? TaskbarRect.Height : TaskbarRect.Width;
+        var length = Math.Max(24, Math.Min(panelLength, Math.Max(24, alongSpan - start - endInset)));
+        // 竖向居中：任务栏比面板厚时上下各留一半，跟 Win11 图标在任务栏里居中一致。
+        var offset = Math.Max(0, Thickness - thickness) / 2;
+
+        return Edge switch
+        {
+            // 竖向任务栏：面板从任务栏窗口客户区顶端往下长，横向贴满任务栏厚度。
+            TaskbarEdge.Left or TaskbarEdge.Right => new NativeMethods.RECT
+            {
+                Left = offset,
+                Top = start,
+                Right = offset + thickness,
+                Bottom = start + length,
+            },
+            // 横向任务栏：面板从客户区左端起，纵向居中贴满厚度。
+            _ => new NativeMethods.RECT
+            {
+                Left = start,
+                Top = offset,
+                Right = start + length,
+                Bottom = offset + thickness,
+            },
+        };
+    }
 }

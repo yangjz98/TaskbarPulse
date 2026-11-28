@@ -24,6 +24,26 @@ public static class ThemeHelper
     public static SystemTheme CurrentTheme =>
         ReadDword(PersonalizeKey, "SystemUsesLightTheme", 0) != 0 ? SystemTheme.Light : SystemTheme.Dark;
 
+    /// <summary>
+    /// 应用（窗口/卡片/浮层）层面的深浅，对应系统「设置 → 个性化 → 颜色 → 默认应用模式」。
+    ///
+    /// 注意它跟 <see cref="CurrentTheme"/> 是两个不同的开关：前者管任务栏和开始菜单，
+    /// 后者管应用窗口，用户完全可以把任务栏设成深色、应用设成浅色。
+    /// 我们的通知卡、助手卡片、设置窗口属于「应用」，所以看这个。
+    /// </summary>
+    public static SystemTheme AppTheme
+    {
+        get
+        {
+            // 没写这个值时按系统主题兜底，避免老系统上默认成浅色。
+            var fallback = CurrentTheme == SystemTheme.Light ? 1 : 0;
+            return ReadDword(PersonalizeKey, "AppsUseLightTheme", fallback) != 0 ? SystemTheme.Light : SystemTheme.Dark;
+        }
+    }
+
+    /// <summary>应用是否该用深色。高对比度一律按深色处理（保证文字对比度）。</summary>
+    public static bool AppIsDark => AppTheme == SystemTheme.Dark || System.Windows.SystemParameters.HighContrast;
+
     public static bool TaskbarTransparencyEnabled => ReadDword(PersonalizeKey, "EnableTransparency", 1) != 0;
 
     public static bool SmallTaskbarButtons => ReadDword(ExplorerAdvancedKey, "TaskbarSmallIcons", 0) != 0;

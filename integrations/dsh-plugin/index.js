@@ -40,6 +40,9 @@ function readOptions(config) {
       typeof raw.titleFallback === 'string' && raw.titleFallback
         ? raw.titleFallback
         : 'DSH 对话',
+    // 深链接模板，支持 {sessionId} 占位符；留空则用 dsh://session/<id>。
+    sessionLinkTemplate:
+      typeof raw.sessionLinkTemplate === 'string' ? raw.sessionLinkTemplate : '',
     // 留空则用 %LOCALAPPDATA%\TaskbarPulse\inbox。
     inboxDirectory:
       (typeof raw.inboxDirectory === 'string' && raw.inboxDirectory) ||
@@ -49,7 +52,7 @@ function readOptions(config) {
 }
 
 /** 每次投递的文件格式，与 TaskbarPulse 的 AgentEvents.cs 一一对应。 */
-function toWireEvent(info) {
+function toWireEvent(info, options) {
   return {
     source: 'dsh',
     sourceLabel: 'DSH',
@@ -57,11 +60,37 @@ function toWireEvent(info) {
     summary: info.summary,
     status: info.status,
     sessionId: info.sessionId,
-    link: '',
+    // 指向这一轮具体对话的深链接。点通知时优先打开它 ——
+    // 只切 dsh 主窗口是定位不到「是哪一条对话」的，用户还得自己翻侧栏。
+    link: deepLinkFor(info.sessionId, options),
     processName: 'DeepSeek Harness',
     workingDirectory: info.workingDirectory,
     timestamp: new Date().toISOString(),
   }
+}
+
+/**
+ * 生成 dsh 会话的深链接。
+ *
+ * 优先用调用方在 config 里给的模板（`sessionLinkTemplate`，
+ * 支持 `{sessionId}` 占位符），这样可以适配将来 URL 方案变化。
+ * 没配就用默认的 `dsh://session/<id>` —— dsh 桌面端注册了 `dsh` scheme。
+ *
+ * 注意 options 必须由调用方传进来：`apply()` 里的 `options` 是函数局部变量，
+ * 直接引用会抛 ReferenceError（被 catch 吞掉后 link 永远是空串）。
+ */
+function deepLinkFor(sessionId, options) {
+  const id = String(sessionId ?? '').trim()
+  if (!id) {
+    return ''
+  }
+
+  const template = options?.sessionLinkTemplate
+  if (typeof template === 'string' && template) {
+    return template.replaceAll('{sessionId}', encodeURIComponent(id))
+  }
+
+  return `dsh://session/${encodeURIComponent(id)}`
 }
 
 /** `turn/end` 的 reason.kind → TaskbarPulse 认识的三种状态。 */
@@ -149,7 +178,7 @@ export function apply(ctx, rawConfig) {
       const file = path.join(inbox, `evt-dsh-${stamp}-${Math.random().toString(36).slice(2, 8)}.json`)
       // 先写临时文件再改名：TaskbarPulse 不会读到写了一半的 json。
       const temp = `${file}.tmp`
-      fs.writeFileSync(temp, JSON.stringify({ producer: 'dsh', events: [toWireEvent(info)] }), 'utf8')
+      fs.writeFileSync(temp, JSON.stringify({ producer: 'dsh', events: [toWireEvent(info, options)] }), 'utf8')
       fs.renameSync(temp, file)
     } catch (error) {
       ctx.logger?.warn?.(`TaskbarPulse 通知投递失败：${String(error)}`)

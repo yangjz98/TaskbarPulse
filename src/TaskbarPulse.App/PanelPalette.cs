@@ -11,6 +11,15 @@ namespace TaskbarPulse;
 /// </summary>
 public sealed class PanelPalette
 {
+    /// <summary>
+    /// 这套配色是给浅色任务栏用的吗？
+    ///
+    /// 必须有这个显式标记：`WithAccent` 会 `new PanelPalette` 复制一套配色，
+    /// 于是 `_palette == PanelPalette.Light` 这种引用比较永远是 false ——
+    /// 之前就因为这个写出了「采样是浅色、却认定调色板不是浅色」的死循环。
+    /// </summary>
+    public bool IsLight { get; init; }
+
     /// <summary>主文字色（歌名、按键）。</summary>
     public Color Text { get; init; }
 
@@ -28,6 +37,7 @@ public sealed class PanelPalette
 
     public static PanelPalette Dark { get; } = new()
     {
+        IsLight = false,
         Text = Color.FromRgb(0xF3, 0xF6, 0xFB),
         MutedText = Color.FromRgb(0x9C, 0xA7, 0xB8),
         Accent = Color.FromRgb(0x4C, 0xC2, 0xFF),
@@ -37,6 +47,7 @@ public sealed class PanelPalette
 
     public static PanelPalette Light { get; } = new()
     {
+        IsLight = true,
         Text = Color.FromRgb(0x1A, 0x1D, 0x22),
         MutedText = Color.FromRgb(0x5F, 0x69, 0x77),
         Accent = Color.FromRgb(0x00, 0x6C, 0xC0),
@@ -69,12 +80,17 @@ public static class TaskbarSurface
     /// <summary>
     /// 用外部（截屏采样）得到的任务栏底色覆盖内置估计值。
     /// 采样失败时保持原值，调用方不需要处理异常。
+    ///
+    /// 注意：深浅判定**只看采样到的颜色本身**，不看调用方传进来的 <paramref name="light"/>。
+    /// 之前按 light 分支校验亮度区间（深色只收 0.02~0.35），结果是：用户把系统切到浅色时，
+    /// 浅色任务栏的采样（亮度 ~0.85）被判定「不可能」而丢弃，面板就一直卡在深色。
     /// </summary>
     public static void AcceptSample(Color color, bool light)
     {
         var luminance = (0.2126 * color.R + 0.7152 * color.G + 0.0722 * color.B) / 255.0;
-        // 太亮或太暗的采样通常是点到了图标/文字上，丢掉。
-        if (light ? luminance is > 0.92 or < 0.55 : luminance is < 0.02 or > 0.35)
+
+        // 只丢掉明显采到图标/纯黑边的极端值；深浅由亮度自己说了算。
+        if (luminance is < 0.02 or > 0.97)
         {
             return;
         }
@@ -101,7 +117,7 @@ public static class TaskbarSurface
     /// 从任务栏本体的像素里取一个底色（屏幕截屏 + 抖动中位数）。
     /// 取不到就用上一次的值，调用方不需要 try/catch。
     /// </summary>
-    public static Color Sample(out long ageMilliseconds)
+    public static Color Sample(out long ageMilliseconds, nint panelHandle = default)
     {
         ageMilliseconds = AgeMilliseconds;
         try
@@ -117,13 +133,31 @@ public static class TaskbarSurface
                 return _sampled;
             }
 
-            using var bitmap = ScreenSampler.Capture(rect);
+            // 优先采「紧挨着面板右侧」的那一小条。
+            //
+            // 为什么不是采整条右半段：Win11 任务栏本身带一层随壁纸走的横向渐变
+            // （左侧偏暗、右侧偏亮时能差 2~4 级），拿远处的颜色去平铺面板，
+            // 面板和任务栏的接缝就会留下一道看得见的色差。
+            // 贴着面板右侧采样，等于是问"我这里本来该是什么颜色"，
+            // 换成任何配色的任务栏都能对上。
+            var region = RightOfPanel(rect, panelHandle) ?? new NativeMethods.RECT
+            {
+                Left = rect.Left + (int)(rect.Width * 0.55),
+                Top = rect.Top,
+                Right = rect.Right,
+                Bottom = rect.Bottom,
+            };
+
+            using var bitmap = ScreenSampler.Capture(region);
             if (bitmap is null)
             {
                 return _sampled;
             }
 
-            var color = ScreenSampler.QuantileColor(bitmap, preferDark: true);
+            // 众数在"两种颜色样本数打平"时才需要裁决。之前这里写死 `preferDark: true`，
+            // 于是浅色任务栏上总会挑到偏暗的那一档 —— 面板比任务栏暗一级，
+            // 看着就像「多盖了一层灰」，用户的原话是「浅色模式的底色有点黑了」。
+            var color = ScreenSampler.MostCommonColor(bitmap, preferDark: ThemeHelper.AppIsDark);
             _sampled = color;
             _sampledAt = Environment.TickCount64;
             ageMilliseconds = 0;
@@ -137,34 +171,55 @@ public static class TaskbarSurface
     }
 
     /// <summary>
-    /// 生成面板底色：底色仍是任务栏本色 + 最右侧 6% 渐隐，
-    /// 但**完全不降低整体不透明度** —— 渐隐只用来让右边界"化开"，
-    /// 主体部分必须是实色，否则 DWM 合成会在任务栏上叠出一层明显变亮的雾。
+    /// 面板右侧紧邻的一小条任务栏（120px 宽），用来问"这个位置本该是什么颜色"。
+    /// 拿不到面板矩形就返回 null，调用方退回整条右半段采样。
+    /// </summary>
+    private static NativeMethods.RECT? RightOfPanel(NativeMethods.RECT tray, nint panelHandle)
+    {
+        if (panelHandle == IntPtr.Zero || !NativeMethods.IsWindow(panelHandle))
+        {
+            return null;
+        }
+
+        if (!NativeMethods.GetWindowRect(panelHandle, out var panel))
+        {
+            return null;
+        }
+
+        const int gap = 6;
+        var left = panel.Right + gap;
+        var right = left + 120;
+        if (right > tray.Right)
+        {
+            right = tray.Right;
+        }
+
+        // 条子太窄就别用了（面板几乎占满整条任务栏时会出现），否则众数会退化成噪声。
+        if (right - left < 40)
+        {
+            return null;
+        }
+
+        return new NativeMethods.RECT
+        {
+            Left = left,
+            Top = tray.Top,
+            Right = right,
+            Bottom = tray.Bottom,
+        };
+    }
+
+    /// <summary>
+    /// 生成面板底色。**只用平铺实色**：
     ///
-    /// 实测：纯平铺时面板内部比任务栏亮 6~10 级（#1C2632 vs #1B2330），
-    /// 用户看着像"贴了张卡片"；把采样改成偏亮分位数后按任务栏本色平铺、
-    /// 边缘收一下，接缝就基本看不出来了。
+    /// 之前试过"右端淡出到透明"来收边，结果在 DWM 合成下整条底色被层叠成
+    /// 一坨偏亮/偏紫的雾（实测任务栏 #1E232A，面板却呈现 #22282E 并且右半边
+    /// 越来越怪），用户看到的就是"贴了一块脏玻璃"。既然横向任务栏上面板
+    /// 就是通栏的一条，收边交给高度和圆角就够了，颜色必须和任务栏一模一样。
     /// </summary>
     public static System.Windows.Media.Brush BuildBackdrop(Color taskbarColor, bool solid, double widthDip)
     {
-        var opaque = Color.FromRgb(taskbarColor.R, taskbarColor.G, taskbarColor.B);
-        if (solid)
-        {
-            return new System.Windows.Media.SolidColorBrush(opaque);
-        }
-
-        var brush = new System.Windows.Media.LinearGradientBrush
-        {
-            StartPoint = new System.Windows.Point(0, 0.5),
-            EndPoint = new System.Windows.Point(1, 0.5),
-        };
-
-        // 94% 之前全是实色，最后 6% 淡出到 70% 不透明度 —— 只收边，不整条发虚。
-        brush.GradientStops.Add(new System.Windows.Media.GradientStop(opaque, 0.0));
-        brush.GradientStops.Add(new System.Windows.Media.GradientStop(opaque, 0.94));
-        brush.GradientStops.Add(new System.Windows.Media.GradientStop(
-            Color.FromArgb(0xB0, taskbarColor.R, taskbarColor.G, taskbarColor.B), 1.0));
-
-        return brush;
+        return new System.Windows.Media.SolidColorBrush(
+            Color.FromRgb(taskbarColor.R, taskbarColor.G, taskbarColor.B));
     }
 }

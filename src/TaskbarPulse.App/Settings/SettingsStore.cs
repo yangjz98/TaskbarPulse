@@ -95,11 +95,10 @@ public sealed class SettingsStore
     {
         settings.PanelWidth = Math.Clamp(settings.PanelWidth, 160, 900);
         settings.ThicknessRatio = Math.Clamp(settings.ThicknessRatio, 0.5, 1.0);
-        settings.CoverCornerRadius = Math.Clamp(settings.CoverCornerRadius, 0, 24);
         settings.ScrollSpeed = Math.Clamp(settings.ScrollSpeed, 0.1, 4);
+        settings.LyricFontSize = Math.Clamp(settings.LyricFontSize, 8, 20);
+        settings.LyricOffsetMilliseconds = Math.Clamp(settings.LyricOffsetMilliseconds, -10000, 10000);
         settings.IgnoredApps ??= [];
-        settings.Netease ??= new NeteaseSettings();
-        settings.Netease.ApiBaseUrl = (settings.Netease.ApiBaseUrl ?? string.Empty).TrimEnd('/');
         settings.AccentColor = string.IsNullOrWhiteSpace(settings.AccentColor) ? AppSettings.DefaultAccent : settings.AccentColor;
         return settings;
     }

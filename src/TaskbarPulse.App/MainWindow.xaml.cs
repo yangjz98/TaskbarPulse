@@ -1,8 +1,9 @@
-using System.IO;
+﻿using System.IO;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
@@ -10,9 +11,10 @@ using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using TaskbarPulse.Agents;
+using TaskbarPulse.Lyrics;
 using TaskbarPulse.Media;
-using TaskbarPulse.Netease;
 using TaskbarPulse.Settings;
+using TaskbarPulse.Widgets;
 
 namespace TaskbarPulse;
 
@@ -23,7 +25,6 @@ public class MainWindow : Window
 {
     private readonly Border _root;
     private readonly Border _barBackground;
-    private readonly Border _artworkLayer;
     private readonly Grid _panelGrid;
     private readonly Border _content;
     private readonly Image _cover;
@@ -38,14 +39,11 @@ public class MainWindow : Window
     private readonly Button _playButton;
     private readonly Button _prevButton;
     private readonly Button _nextButton;
-    private readonly Button _likeButton;
     private readonly Grid _layout;
     private readonly Canvas _titleCanvas;
     private readonly TranslateTransform _titleTransform;
-    private bool _liked;
 
     private readonly SettingsStore _store;
-    private readonly NeteaseClient _netease = new();
     private readonly IMediaService _media;
     private readonly AppBarDock _appBar;
     private readonly WindowCallbacks _callbacks;
@@ -55,6 +53,19 @@ public class MainWindow : Window
     private MediaSnapshot _snapshot = MediaSnapshot.Empty;
     private PanelPalette _palette = PanelPalette.Dark;
     private string _lastTrackKey = string.Empty;
+    private MenuFlyout? _menuFlyout;
+    private AgentCardWindow? _agentCard;
+    private bool _hoverActive;
+
+    /// <summary>最近一次把窗口提到 z 序最前的时间戳（Environment.TickCount64）。</summary>
+    private long _zTopAt;
+    private readonly LyricFetcher _lyrics = new();
+    private LyricDocument? _currentLyrics;
+    private string? _lyricTrackKey;
+    private string? _lastLyricText;
+    private int _pausedLyricIndex = -1;
+    private string? _lyricFlyoutText;
+    private FlyoutWindow? _lyricFlyout;
     private DispatcherTimer? _ticker;
     private DispatcherTimer? _scrollTimer;
     private CancellationTokenSource? _pollCts;
@@ -69,8 +80,24 @@ public class MainWindow : Window
     private readonly ObservableCollection<AgentNotice> _notices = [];
     private readonly HashSet<string> _dedupe = new(StringComparer.OrdinalIgnoreCase);
     private readonly Button _agentButton;
+    /// <summary>助手入口的自绘图标（中心节点 + 三个卫星），换主题时要重画。</summary>
+    private FrameworkElement _agentIcon;
+
+    /// <summary>角标底板：带强调色底的小胶囊，白字在它里面。显示/隐藏控制的是它。</summary>
+    private readonly Border _agentBadgeHost;
+
+    /// <summary>角标里的数字。</summary>
     private readonly TextBlock _agentBadge;
     private int _unseenAgentEvents;
+
+    /// <summary>每秒确认一次自己的窗口还活着（任务栏重建会把子窗口一起带走）。</summary>
+    private readonly DispatcherTimer _healthTimer;
+
+    /// <summary>防止「采样→重算配色→再采样」递归。</summary>
+    private bool _paletteSyncing;
+
+    /// <summary>助手图标当前是按浅色还是深色画的（换深浅时才重画）。</summary>
+    private bool _iconLight;
 
     public MainWindow(SettingsStore store, IMediaService media)
     {
@@ -78,6 +105,18 @@ public class MainWindow : Window
         _media = media;
         _settings = store.Current;
         _taskbarWatcher = new TaskbarWatcher(this);
+
+        // 系统主题（深/浅）一变就重算配色：否则面板会一直停在启动时的那套颜色上。
+        Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+
+        // 换主题时 explorer 会重建任务栏，我们的子窗口被连带销毁却收不到 Closed，
+        // 只能自己定期确认窗口还活着。
+        _healthTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromSeconds(1),
+        };
+        _healthTimer.Tick += OnHealthTick;
+        _healthTimer.Start();
 
         Title = "TaskbarPulse";
         WindowStyle = WindowStyle.None;
@@ -93,8 +132,12 @@ public class MainWindow : Window
         Height = 36;
 
         _titleTransform = new TranslateTransform();
+
+        // 字体的用色和 Win11 任务栏保持一致：系统用 Segoe UI Variable Text，
+        // 行高更紧、字重更细，看起来才像任务栏自己的一部分而不是贴上去的标签。
         _title = new TextBlock
         {
+            FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
             FontSize = 12.5,
             FontWeight = FontWeights.SemiBold,
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -104,23 +147,41 @@ public class MainWindow : Window
 
         _artist = new TextBlock
         {
-            FontSize = 10.5,
+            FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
+            FontSize = 11,
+            FontWeight = FontWeights.Normal,
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         };
+
+        // 面板是钉在任务栏上的小条，字很小（11~12.5px）。
+        // - UseLayoutRounding + SnapsToDevicePixels 会把每个字形强行对到整数像素，笔画发硬；
+        // - ClearType 的次像素着色在这种字号下会产生彩色毛边，比周围系统菜单更「锐」。
+        // 所以这里改成灰度抗锯齿 + Ideal 排版：笔画边缘是均匀的灰阶过渡，
+        // 与 Win11 自身的小字号渲染风格一致，看起来才不像后贴上去的。
+        // 封面图仍保留高质量缩放（位图需要它）。
+        foreach (var block in new[] { _title, _artist })
+        {
+            TextOptions.SetTextFormattingMode(block, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(block, TextRenderingMode.Grayscale);
+            TextOptions.SetTextHintingMode(block, TextHintingMode.Auto);
+        }
 
         _titleCanvas = new Canvas { ClipToBounds = true };
 
         _cover = new Image
         {
             Stretch = Stretch.UniformToFill,
-            SnapsToDevicePixels = true,
+            SnapsToDevicePixels = false,
         };
         RenderOptions.SetBitmapScalingMode(_cover, BitmapScalingMode.HighQuality);
 
+        // 圆形封面靠 Border.CornerRadius + 裁剪实现（见 ApplySettings 里的 ClipCoverToCircle）。
+
         _coverBorder = new Border
         {
-            CornerRadius = new CornerRadius(6),
+            // 圆形封面：圆角取边长一半（26/2），在 ApplySettings 里会随实际尺寸重算。
+            CornerRadius = new CornerRadius(13),
             ClipToBounds = true,
             Child = _cover,
             VerticalAlignment = VerticalAlignment.Center,
@@ -128,16 +189,38 @@ public class MainWindow : Window
             Height = 26,
         };
 
-        _progressTrack = new Rectangle { RadiusX = 1.5, RadiusY = 1.5 };
+        // 进度线：只在真的有播放进度时才画，而且只是一条 2px 的细线。
+        // 空轨道（还没播放/没有时长时）一律不显示 —— 它会横着贯穿整个面板，
+        // 看起来就像面板底下压了一条多余的灰线。
+        _progressTrack = new Rectangle { RadiusX = 1, RadiusY = 1 };
         _progressFill = new Rectangle
         {
-            RadiusX = 1.5,
-            RadiusY = 1.5,
+            RadiusX = 1,
+            RadiusY = 1,
             HorizontalAlignment = HorizontalAlignment.Left,
         };
-        _progressBar = new Grid { Height = 3, VerticalAlignment = VerticalAlignment.Bottom };
-        _progressBar.Children.Add(_progressTrack);
-        _progressBar.Children.Add(_progressFill);
+
+        // 可拖拽：2px 的线自己太细，点不中。外面套一层 12px 高的透明感应区，
+        // 只要有播放进度就常驻可点（鼠标移上去光标变手、线也变粗一点）。
+        _progressBar = new Grid
+        {
+            Height = 12,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(4, 0, 3, 0),
+            Background = Brushes.Transparent,
+            Cursor = Cursors.Hand,
+        };
+
+        var trackHost = new Grid { Height = 2, VerticalAlignment = VerticalAlignment.Bottom };
+        trackHost.Children.Add(_progressTrack);
+        trackHost.Children.Add(_progressFill);
+        _progressBar.Children.Add(trackHost);
+        _progressBar.Visibility = Visibility.Collapsed;
+
+        _progressBar.MouseLeftButtonDown += OnProgressMouseDown;
+        _progressBar.MouseMove += OnProgressMouseMove;
+        _progressBar.MouseLeftButtonUp += OnProgressMouseUp;
 
         _time = new TextBlock
         {
@@ -146,64 +229,94 @@ public class MainWindow : Window
             Margin = new Thickness(6, 0, 0, 0),
         };
 
-        _prevButton = CreateIconButton("\u23EE", 22);
-        _playButton = CreateIconButton("\u25B6", 24);
-        _nextButton = CreateIconButton("\u23ED", 22);
+        _prevButton = CreateIconButton(Glyphs.Previous, 20);
+        _playButton = CreateIconButton(Glyphs.Play, 21);
+        _nextButton = CreateIconButton(Glyphs.Next, 20);
         _prevButton.Click += (_, _) => _ = ExecuteAsync(() => _media.SkipPreviousAsync());
         _playButton.Click += (_, _) => _ = ExecuteAsync(() => _media.TogglePlayPauseAsync());
         _nextButton.Click += (_, _) => _ = ExecuteAsync(() => _media.SkipNextAsync());
 
-        _likeButton = CreateIconButton("\u2661", 22);
-        _likeButton.ToolTip = "喜欢这首歌（需要配置网易云 API）";
-        _likeButton.Click += (_, _) => _ = ToggleLikeAsync();
+        // 「喜欢/红心」按钮已移除：它依赖本地 NeteaseCloudMusicApi + 登录 cookie，
+        // 对绝大多数用户来说永远是灰的（点下去只会提示「先去配置」），
+        // 占着按钮组最右侧的位置却帮不上忙。相关设置项与客户端已一并删除。
 
+        // 未读数角标：做成一小块带底色的圆角胶囊，白字压在强调色上。
+        //
+        // 原来是一个纯白 9px 字、没有底色，只有当图标本身是深色时才勉强看见；
+        // 面板底色来自任务栏采样，浅色主题下白字直接消失（用户反馈「数字看不清」）。
+        // 现在无论底层是什么颜色，胶囊都自带对比。
         _agentBadge = new TextBlock
         {
             Text = string.Empty,
-            FontSize = 9,
+            FontSize = 7,
             FontWeight = FontWeights.Bold,
             Foreground = Brushes.White,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, -1, -1, 0),
-            Visibility = Visibility.Collapsed,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            // 行高压到字高附近，否则胶囊会被 WPF 的行距撑高、看起来是竖长条。
+            LineHeight = 7,
+            LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
         };
 
-        // 「AI」入口：默认藏在右侧；有助手完成任务时点亮并带一个数字角标，
-        // 点一下会展开最近完成的对话列表（点条目直接跳回去）。
+        // 角标只有 7px 字，必须用 Display 排版 + 像素对齐：Ideal 在半像素上
+        // 会被灰度抗锯齿抹成一团灰，数字就彻底读不出来（用户原话「数字看不清」）。
+        TextOptions.SetTextFormattingMode(_agentBadge, TextFormattingMode.Display);
+        TextOptions.SetTextRenderingMode(_agentBadge, TextRenderingMode.Grayscale);
+        TextOptions.SetTextHintingMode(_agentBadge, TextHintingMode.Fixed);
+
+        _agentBadgeHost = new Border
+        {
+            Background = new SolidColorBrush(_palette.Accent),
+            CornerRadius = new CornerRadius(5.5),
+            // 11 而不是 14：14 会盖住图标正中，只剩半圈露在外面，
+            // 本来是「角上有个数字」，看着像「数字贴在图标上」。
+            MinWidth = 11,
+            Height = 11,
+            Padding = new Thickness(2, 0, 2, 0),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            // 角标放在按钮范围的角上（不再用负边距往外顶）：
+            // 面板内容层是 ClipToBounds，负边距会把角标直接裁掉 —— 之前根本没显示出来。
+            Margin = new Thickness(0, 0.5, 0.5, 0),
+            Visibility = Visibility.Collapsed,
+            Child = _agentBadge,
+        };
+
+        // 「AI」入口：平时是一盏很淡的聊天图标，有未读完成通知时点亮并带数字角标，
+        // 点一下展开最近完成的对话列表（点条目直接跳回那个会话）。
         //
         // 这里不能复用 CreateIconButton：那个按钮的内容是一个 TextBlock，
         // 换成 Grid（图标 + 角标）之后 TextBlock 的隐藏样式就失效了，
         // WPF 会把默认按钮外观（浅色底方块）画出来。
         _agentButton = new Button
         {
-            Width = 20,
-            Height = 20,
+            Width = 26,
+            Height = 26,
             Padding = new Thickness(0),
             BorderThickness = new Thickness(0),
             Background = Brushes.Transparent,
             Focusable = false,
             Cursor = Cursors.Hand,
             VerticalAlignment = VerticalAlignment.Center,
-            ToolTip = "AI 助手完成通知（点开最近完成）",
-            Visibility = Visibility.Collapsed,
+            // 和左边三个运输键之间留一道缝：它们是「控制播放」，它是「看通知」，
+            // 挤在一起时手指很容易点错（尤其面板只有 26px 高）。
+            Margin = new Thickness(4, 0, 0, 0),
+            Template = BuildCircularButtonTemplate(),
+            ToolTip = "AI 助手完成通知",
         };
         _agentButton.Click += (_, _) => ShowAgentMenu();
+        // 图标是自己画的矢量图（中心节点 + 三个卫星），不是字体字形：
+        // 对话气泡太像「聊天」，读不出「多个 AI 助手汇聚」的意思。
+        // 17 → 21：任务栏图标普遍在 20~24，17 显得拘谨，也点不准。
+        _agentIcon = AgentGlyph.CreateBrand(21);
         _agentButton.Content = new Grid
         {
-            Width = 20,
-            Height = 20,
+            Width = 26,
+            Height = 26,
             Children =
             {
-                new TextBlock
-                {
-                    Text = "\uE8BD",
-                    FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
-                    FontSize = 13,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center,
-                },
-                _agentBadge,
+                _agentIcon,
+                _agentBadgeHost,
             },
         };
 
@@ -215,8 +328,21 @@ public class MainWindow : Window
         _transport.Children.Add(_prevButton);
         _transport.Children.Add(_playButton);
         _transport.Children.Add(_nextButton);
-        _transport.Children.Add(_likeButton);
         _transport.Children.Add(_agentButton);
+
+        // 按钮宽高必须显式定死：Button 模板换成圆角 Border 后 Measure 不再
+        // 自动取 Content 直径，StackPanel 里会被压扁/裁掉。
+        // 面板固定宽度下按钮组要吃 5×22px，所以面板最短宽度（168）也得留够，
+        // 否则文本列会被挤成 0 宽（见 ComputePanelLength 的 MinPanelWidth）。
+        foreach (var child in _transport.Children)
+        {
+            // agent 按钮自己决定尺寸（26，比运输键大一档），别在这里被压回 20。
+            if (child is FrameworkElement element && !ReferenceEquals(element, _agentButton))
+            {
+                element.Width = 20;
+                element.MinWidth = 20;
+            }
+        }
 
         var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
         textStack.Children.Add(_title);
@@ -224,26 +350,28 @@ public class MainWindow : Window
         _titleCanvas.Children.Add(textStack);
         _titleCanvas.SizeChanged += (_, _) => UpdateTitleClip();
 
-        _layout = new Grid { Margin = new Thickness(0) };
+        // 布局用「封面 | 文本（占满剩余） | 按钮组」三列。
+        // 之前多一个 Auto 列放时间轴，300px 宽时两列 Auto 抢空间，
+        // 按钮组被挤出可视区只剩半截 —— 时间轴留空且只有 10px 字，
+        // 直接并进文本列，让按钮组永远贴住右边界。
+        _layout = new Grid { Margin = new Thickness(0), ClipToBounds = true };
         _layout.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         _layout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        _layout.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         _layout.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         _layout.Children.Add(_coverBorder);
         Grid.SetColumn(_titleCanvas, 1);
         _layout.Children.Add(_titleCanvas);
-        Grid.SetColumn(_time, 2);
-        _layout.Children.Add(_time);
-        Grid.SetColumn(_transport, 3);
+        Grid.SetColumn(_transport, 2);
         _layout.Children.Add(_transport);
 
-        // 内容层单独加边距：左 8 让封面不贴任务栏边缘（和 Win11 图标的留白一致），
-        // 右边只留 2 —— 任务栏右半段是托盘的固定地盘，碰不到面板，留白多了反而会
-        // 在左侧堆出一截空白，看起来像"面板左边有个缺口"。
+        // 内容层单独加边距。水平内边距是逻辑像素，会跟着 DPI 一起放大：
+        // 左 7（≈Win11 任务栏图标留白）/ 右 6（托盘侧永远碰不到，留一点呼吸感）。
+        // 另外必须整体缩到面板高度以内 —— 面板只占任务栏 86% 高，
+        // 垂直内边距会给封面和两行文字留出上下各 2px 的余量，避免贴边被裁。
         _content = new Border
         {
             Child = _layout,
-            Padding = new Thickness(8, 0, 2, 0),
+            Padding = new Thickness(7, 2, 6, 2),
         };
 
         // 顶部 1px 分隔线：复刻任务栏在按钮区上方那条极淡的边线，
@@ -264,21 +392,14 @@ public class MainWindow : Window
             Background = new SolidColorBrush(TaskbarSurface.Default(false)),
         };
 
-        // 封面毛玻璃层：很淡地垫在最底下，只负责「有音乐时任务栏有点温度」，
-        // 上面再用任务栏本色盖一层，保证不会显得是另一块面板。
-        _artworkLayer = new Border
-        {
-            Visibility = Visibility.Collapsed,
-            IsHitTestVisible = false,
-        };
-
-        // 层级：任务栏本色底 → 封面微光 → 内容 → 进度条 → 顶部分隔线
+        // 层级：任务栏本色底 → 内容 → 进度条 → 顶部分隔线
+        // （曾经在底色和内容之间还有一层「封面毛玻璃」，因为会把整块面板压暗、
+        //   和任务栏对不上色，已经彻底移除。）
         _panelGrid = new Grid
         {
             Children =
             {
                 _barBackground,
-                _artworkLayer,
                 _content,
                 _progressBar,
                 sepLine,
@@ -325,13 +446,59 @@ public class MainWindow : Window
         _ = PollAsync();
     }
 
+    /// <summary>
+    /// 面板窗口被任务栏连带销毁时触发（换深浅主题、换壁纸、explorer 重启）。
+    ///
+    /// 面板是 `Shell_TrayWnd` 的子窗口，父窗口一销毁子窗口就跟着没了 ——
+    /// 但 WPF 的 Window 对象并不知情（不会走 Closing/Closed），于是出现
+    /// 「进程还在、日志正常、屏幕上什么都没有」这种最难查的状态。
+    /// 由 App 收这个事件重建窗口。
+    /// </summary>
+    public event EventHandler? Destroyed;
+
+    /// <summary>每秒问一次自己的窗口还在不在。</summary>
+    private void OnHealthTick(object? sender, EventArgs e)
+    {
+        if (_windowHandle == nint.Zero || NativeMethods.IsWindow(_windowHandle))
+        {
+            return;
+        }
+
+        _healthTimer.Stop();
+        Log.Warn("面板窗口已不存在（大概率是任务栏被重建），请求重建");
+        Destroyed?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>重建前先把旧实例的定时器/监听全部停掉，避免两份在跑。</summary>
+    public void PrepareForRebuild()
+    {
+        try
+        {
+            StopTimers();
+            _healthTimer.Stop();
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+            _taskbarWatcher.Dispose();
+            _inbox.EventReceived -= OnAgentEvent;
+            _inbox.Dispose();
+            _lyrics.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"清理旧面板时出错（可忽略）：{ex.Message}");
+        }
+    }
+
     protected override void OnClosed(EventArgs e)
     {
         StopTimers();
+        Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+        _healthTimer.Stop();
         _taskbarWatcher.Dispose();
         _inbox.EventReceived -= OnAgentEvent;
         _inbox.Dispose();
         _popup?.Close();
+        _lyricFlyout?.Close();
+        _lyrics.Dispose();
         _appBar.Dispose();
         base.OnClosed(e);
     }
@@ -339,7 +506,7 @@ public class MainWindow : Window
     /// <summary>重新读取任务栏几何，必要时重新停靠。</summary>
     public bool RefreshTaskbar(bool force = false)
     {
-        var handle = NativeMethods.FindWindowW("Shell_TrayWnd", null);
+        var handle = ResolveTaskbarHandle();
         if (handle == nint.Zero)
         {
             return false;
@@ -360,6 +527,28 @@ public class MainWindow : Window
         }
 
         return changed;
+    }
+
+    /// <summary>
+    /// 面板应该贴哪块屏幕的任务栏。
+    /// 用户没指定屏幕（Primary）时直接用主任务栏，避免多一次枚举；
+    /// 指定了屏幕才去按显示器筛 `Shell_SecondaryTrayWnd`。
+    /// </summary>
+    private nint ResolveTaskbarHandle()
+    {
+        if (_settings.PanelMonitor == MonitorChoice.Specific)
+        {
+            var monitor = Monitors.Resolve(_settings.PanelMonitorIndex);
+            var handle = TaskbarLocator.FindTaskbarForMonitor(monitor);
+            if (handle != nint.Zero)
+            {
+                return handle;
+            }
+
+            Log.Warn($"显示器 {monitor.Index + 1} 上没找到任务栏，退回主任务栏");
+        }
+
+        return NativeMethods.FindWindowW("Shell_TrayWnd", null);
     }
 
     /// <summary>
@@ -419,80 +608,96 @@ public class MainWindow : Window
         _agentButton.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         if (!show)
         {
+            _agentBadgeHost.Visibility = Visibility.Collapsed;
             return;
         }
 
-        _agentBadge.Text = _unseenAgentEvents <= 0
-            ? string.Empty
-            : _unseenAgentEvents > 9 ? "9+" : _unseenAgentEvents.ToString();
-        _agentBadge.Visibility = _unseenAgentEvents <= 0 ? Visibility.Collapsed : Visibility.Visible;
+        // 空状态不显示「0」：没消息时就是一盏暗灯，有未读才亮起数字。
+        _agentBadge.Text = _unseenAgentEvents > 9 ? "9+" : _unseenAgentEvents.ToString();
+        _agentBadgeHost.Visibility = _unseenAgentEvents <= 0 ? Visibility.Collapsed : Visibility.Visible;
+        _agentButton.ToolTip = _unseenAgentEvents <= 0
+            ? "AI 助手完成通知（暂无新消息，点开可看历史）"
+            : $"AI 助手完成通知：{_unseenAgentEvents} 条未读";
     }
 
     private void ShowAgentPopup(AgentEvent evt)
     {
-        _popup ??= new AgentPopup(TimeSpan.FromSeconds(Math.Clamp(_settings.Agents.PopupSeconds, 3, 120)));
+        _popup ??= new AgentPopup(
+            SurfacesDark,
+            TimeSpan.FromSeconds(Math.Clamp(_settings.Agents.PopupSeconds, 3, 120)));
         _popup.Push(evt);
 
         // Push 之后窗口已经有实际尺寸，这时再按任务栏所在边把气泡摆到面板旁边。
-        _popup.PlaceNear(
-            _taskbar.ToPanelDockRect(
-                (int)Math.Round(_settings.PanelWidth * WindowNative.GetDpiScale(_windowHandle)),
-                (int)Math.Max(12, Math.Round(_taskbar.Thickness * _settings.ThicknessRatio)),
-                0,
-                0),
-            _taskbar.Edge);
+        _popup.PlaceNear(PopupAnchorRect(), _taskbar.Edge);
     }
 
-    /// <summary>点「AI」按钮：展开最近完成的对话，点条目直接跳回去。</summary>
+    /// <summary>
+    /// 气泡的锚点矩形。用户可以把气泡单独指到另一块屏幕（比如面板在主屏、
+    /// 通知丢到副屏），所以这里不直接复用面板矩形，而是按气泡自己的屏幕设置
+    /// 算出一块「同尺寸、同贴边」的虚拟锚点，交给 <see cref="AgentPopup.PlaceNear"/> 继续摆。
+    /// </summary>
+    private NativeMethods.RECT PopupAnchorRect()
+    {
+        var cfg = _settings.Agents;
+        var dpiScale = WindowNative.GetDpiScale(_windowHandle);
+        var alongPx = (int)Math.Round(_settings.PanelWidth * dpiScale);
+        var crossAxisPx = (int)Math.Max(12, Math.Round(_taskbar.Thickness * _settings.ThicknessRatio));
+
+        if (cfg.PopupMonitor == MonitorChoice.Specific)
+        {
+            var monitor = Monitors.Resolve(cfg.PopupMonitorIndex);
+            if (!monitor.IsPrimary)
+            {
+                // 副屏：沿用面板的宽度/厚度，贴在该屏任务栏起端。
+                // 副任务栏一般没有开始按钮占据左侧，所以直接从屏幕左边缘开始。
+                var bounds = monitor.Bounds;
+                var edgeY = bounds.Bottom - crossAxisPx;
+                return new NativeMethods.RECT
+                {
+                    Left = bounds.Left,
+                    Top = edgeY,
+                    Right = bounds.Left + alongPx,
+                    Bottom = bounds.Bottom,
+                };
+            }
+        }
+
+        return _taskbar.ToPanelDockRect(alongPx, crossAxisPx, 0, 0);
+    }
+
+    /// <summary>
+    /// 点面板上的气泡图标：弹一张卡片，上半部分是助手入口（dsh / ChatGPT / 豆包），
+    /// 下半部分是最近完成的对话通知。点条目就切回去。
+    /// </summary>
     private void ShowAgentMenu()
     {
         _unseenAgentEvents = 0;
         UpdateAgentBadge();
 
-        if (_notices.Count == 0)
+        // 每次弹出都重新探测进程状态：用户可能刚关掉 dsh，也可能刚打开 GPT。
+        // 传进显示开关：没装的助手默认不出来，用户也可以在设置里强行关掉某个。
+        var apps = AgentHub.RefreshStatus(_settings.Agents.AgentVisibility);
+
+        // 复用同一张卡，避免连点时开出好几个窗口。
+        if (_agentCard is { IsShown: true })
         {
-            MessageBox.Show(
-                $"还没有收到助手完成通知。\n\n收件箱目录：\n{_inbox.Directory}\n\n" +
-                "任何程序往该目录写一个事件 json 就能推到这里；dsh 的插件会自动写。",
-                "TaskbarPulse",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
+            _agentCard.Build(apps, _notices);
+            _agentCard.PlaceNear(PanelScreenRect(), _taskbar.Edge);
             return;
         }
 
-        var menu = new ContextMenu
-        {
-            PlacementTarget = _agentButton,
-            Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom,
-        };
+        _agentCard = new AgentCardWindow(SurfacesDark, () => _agentCard = null);
+        _agentCard.Build(apps, _notices);
+        _agentCard.ShowAtCard(PanelScreenRect(), _taskbar.Edge);
+    }
 
-        foreach (var notice in _notices.Take(8))
-        {
-            var evt = notice.Event;
-            var item = new MenuItem
-            {
-                Header = $"{notice.Glyph}  {notice.Title}  ·  {evt.Source}  {evt.Timestamp:HH:mm}",
-                ToolTip = string.IsNullOrWhiteSpace(evt.Summary) ? evt.Link : evt.Summary,
-            };
-            item.Click += (_, _) => AgentNavigator.Navigate(evt);
-            menu.Items.Add(item);
-        }
-
-        menu.Items.Add(new Separator());
-        var open = new MenuItem { Header = "打开收件箱目录" };
-        open.Click += (_, _) => _inbox.OpenInExplorer();
-        menu.Items.Add(open);
-
-        var clear = new MenuItem { Header = "清空最近完成" };
-        clear.Click += (_, _) =>
-        {
-            _notices.Clear();
-            _unseenAgentEvents = 0;
-            UpdateAgentBadge();
-        };
-        menu.Items.Add(clear);
-
-        menu.IsOpen = true;
+    /// <summary>面板在屏幕上的矩形（物理像素），给各种浮层当锚点用。</summary>
+    private NativeMethods.RECT PanelScreenRect()
+    {
+        var ratio = WindowNative.GetDpiScale(_windowHandle);
+        var crossAxisPx = (int)Math.Max(12, Math.Round(_taskbar.Thickness * _settings.ThicknessRatio));
+        var alongPx = ComputePanelLength(ratio, (int)Math.Round(6 * ratio));
+        return _taskbar.ToPanelDockRect(alongPx, crossAxisPx, 0, 0);
     }
 
     /// <summary>
@@ -515,6 +720,26 @@ public class MainWindow : Window
         var logicalThickness = crossAxisPx / (dpiScale <= 0 ? 1.0 : dpiScale);
         _root.Width = vertical ? logicalThickness : double.NaN;
         _root.Height = vertical ? double.NaN : logicalThickness;
+    }
+
+    /// <summary>
+    /// 把封面裁成正圆。
+    ///
+    /// 为什么不能只设 <c>Border.CornerRadius</c>：那只是把**边框自己**画圆，
+    /// 里面的 <c>Image</c> 依然是矩形，四个角会从圆弧外面露出来 ——
+    /// 看上去仍是「一张方图配一个圆角框」。<c>ClipToBounds</c> 也只按矩形范围裁，
+    /// 对圆角同样无效。所以必须给 Image 一个真正的圆形裁剪几何。
+    /// </summary>
+    private void ClipCoverToCircle(double radius)
+    {
+        if (radius <= 0)
+        {
+            _cover.Clip = null;
+            return;
+        }
+
+        // 尺寸变化时重建几何：EllipseGeometry 不跟随控件尺寸自动缩放。
+        _cover.Clip = new EllipseGeometry(new Point(radius, radius), radius, radius);
     }
 
     /// <summary>把窗口摆到面板应有的位置。</summary>
@@ -559,22 +784,31 @@ public class MainWindow : Window
         }
         else
         {
-            // Docker 式叠靠：贴在任务栏内侧，但不向 shell 申请独占空间，
+            // Docker 式叠靠：贴在任务栏上，但不向 shell 申请独占空间，
             // 因此不会把桌面窗口挤走（AppBar 模式会）。
             if (_appBar.IsRegistered)
             {
                 _appBar.Remove();
             }
 
-            // 悬浮条需要不透明底（否则会透出下面的窗口），由 ApplySettings 按模式设置背景。
+            // 关键：必须挂成任务栏的**子窗口**。
+            //
+            // 独立的 TOPMOST 浮层在 Win11 上根本压不住任务栏（实测：窗口存在、
+            // UIA 能枚举到每个按钮，但像素被任务栏整块盖住，屏幕上什么都看不到）。
+            // 挂成子窗口后由 explorer 的窗口管理器一起画，层次天然正确，
+            // 任务栏换边时只要改子窗口在客户区坐标里的位置即可。
+            TaskbarChildHost.Attach(_windowHandle, _taskbar.TaskbarHandle);
+
+            var client = _taskbar.ToPanelClientRect(alongPx, crossAxisPx, 0, gapPx, gapPx);
             NativeMethods.SetWindowPos(
                 _windowHandle,
-                NativeMethods.HWND_TOPMOST,
-                desired.Left,
-                desired.Top,
-                desired.Width,
-                desired.Height,
-                NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+                nint.Zero,
+                client.Left,
+                client.Top,
+                client.Width,
+                client.Height,
+                NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW |
+                NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOOWNERZORDER);
         }
 
         SetVisible(ShouldShow());
@@ -594,10 +828,16 @@ public class MainWindow : Window
     /// </summary>
     private int ComputePanelLength(double dpiScale, int gapPx)
     {
+        // 紧凑形态只剩一个图标，长度固定，不参与下面的避让计算。
+        if (_compact)
+        {
+            return (int)Math.Round(CompactPanelWidth * dpiScale);
+        }
+
         var desired = (int)Math.Round(_settings.PanelWidth * dpiScale);
         var minimum = (int)Math.Round(MinPanelWidth * dpiScale);
 
-        var lead = TaskbarLocator.MeasureContentLead(_taskbar.TaskbarHandle, _taskbar);
+        var lead = TaskbarLocator.MeasureContentLead(_taskbar.TaskbarHandle, _taskbar, _windowHandle);
         if (lead is { } contentLead)
         {
             var origin = _taskbar.IsVertical ? _taskbar.TaskbarRect.Top : _taskbar.TaskbarRect.Left;
@@ -606,27 +846,97 @@ public class MainWindow : Window
             {
                 var centerAligned = TaskbarLocator.IsCenterAligned();
                 var budget = centerAligned ? available : (int)Math.Round(available * 0.35);
-                if (budget < minimum)
-                {
-                    // 图标靠左布局时起端没有空位：宁可贴到最小宽度，也不整条盖住图标区。
-                    return minimum;
-                }
 
-                return Math.Min(desired, budget);
+                // 空间够就让到设置宽度；不够时**连最小宽度也让位** ——
+                // 「宁可窄一点」比「压住开始按钮」好：压住按钮是全损，面板变窄只是难看。
+                var result = budget >= minimum ? Math.Min(desired, budget) : Math.Max(budget, 0);
+                Log.Debug($"面板长度：desired={desired} lead={contentLead} origin={origin} gap={gapPx} "
+                    + $"available={available} center={centerAligned} budget={budget} min={minimum} → {result}");
+                return result;
             }
         }
 
+        Log.Debug($"面板长度：desired={desired} lead={(lead?.ToString() ?? "null")}（量不到内容区，按设置宽度走）");
         return desired;
     }
 
     /// <summary>任务栏很挤时面板能缩到的最小长度（逻辑像素）。</summary>
-    private const double MinPanelWidth = 168;
+    private const double MinPanelWidth = 210;
+
+    /// <summary>紧凑形态（只有助手按钮）标记，由 <see cref="ApplyCompactMode"/> 维护。</summary>
+    private bool _compact;
+
+    /// <summary>
+    /// 浮层（通知卡 / 助手卡片 / 右键菜单）该用深色还是浅色。
+    ///
+    /// 以前这三处都写 `_palette != PanelPalette.Light`，等于跟着面板底色走；
+    /// 但面板底色是从任务栏采样来的、还会被设置里的「跟随系统主题」影响，
+    /// 于是出现「系统是浅色、面板是浅色、通知卡却是深色」的割裂。
+    /// 卡片/菜单属于应用界面，应当跟系统的「默认应用模式」一致。
+    /// </summary>
+    private bool SurfacesDark => _settings.FollowSystemTheme
+        ? ThemeHelper.AppIsDark
+        : !_palette.IsLight;
+
+    /// <summary>按亮度判断这个颜色算浅色还是深色（阈值取中段，避免灰底来回跳）。</summary>
+    private static bool IsLightColor(System.Windows.Media.Color color)
+        => (0.2126 * color.R + 0.7152 * color.G + 0.0722 * color.B) / 255.0 > 0.55;
+
+    /// <summary>
+    /// 系统主题变了（用户在设置里切深色/浅色、或换主题包）时重算整套配色。
+    ///
+    /// 之前只在启动和改设置时算一次，所以用户切到浅色后：面板仍铺深色、
+    /// 文字仍是白字、助手图标那块白色方片在浅色任务栏上几乎看不见。
+    /// </summary>
+    private void OnUserPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category is not (Microsoft.Win32.UserPreferenceCategory.General
+            or Microsoft.Win32.UserPreferenceCategory.Color))
+        {
+            return;
+        }
+
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            Log.Info($"系统主题变化（{e.Category}）：重新应用配色");
+            ApplySettings(_settings, reposition: false);
+            RebuildAgentIcon();
+        }));
+    }
+
+    /// <summary>按钮里的助手图标颜色取自调色板，换主题要重画一遍。</summary>
+    private void RebuildAgentIcon()
+    {
+        if (_agentButton.Content is not Grid grid)
+        {
+            return;
+        }
+
+        var index = grid.Children.IndexOf(_agentIcon);
+        if (index < 0)
+        {
+            return;
+        }
+
+        // 图标固定白方片 + 蓝环，不随主题换色（换了反而不像同一个应用了）。
+        var replacement = AgentGlyph.CreateBrand(21);
+        grid.Children.RemoveAt(index);
+        grid.Children.Insert(index, replacement);
+        _agentIcon = replacement;
+    }
 
     /// <summary>应用设置。</summary>
     public void ApplySettings(AppSettings settings, bool reposition = true)
     {
         _settings = settings;
-        var light = settings.FollowSystemTheme && ThemeHelper.CurrentTheme == SystemTheme.Light;
+
+        // 面板配色跟「任务栏实际长什么样」走，而不是只信注册表：
+        // 任务栏是用户面前真正的地面，注册表只是启动前还没采样时的提示。
+        // 采样够新就用亮度判断，太旧（或没采过）才退回系统主题。
+        var light = settings.FollowSystemTheme
+            && (TaskbarSurface.AgeMilliseconds < 60_000
+                ? IsLightColor(TaskbarSurface.Current)
+                : ThemeHelper.CurrentTheme == SystemTheme.Light);
         _palette = light ? PanelPalette.Light : PanelPalette.Dark;
         _palette = WithAccent(_palette, ResolveAccent(settings, _snapshot));
 
@@ -635,26 +945,56 @@ public class MainWindow : Window
         _artist.Foreground = new SolidColorBrush(_palette.MutedText);
         _time.Foreground = new SolidColorBrush(_palette.MutedText);
         _progressFill.Fill = new SolidColorBrush(_palette.Accent);
-        _progressTrack.Fill = new SolidColorBrush(WithAlpha(_palette.MutedText, 0x33));
-        _likeButton.Visibility = settings.ShowLikeButton ? Visibility.Visible : Visibility.Collapsed;
+        _progressTrack.Fill = new SolidColorBrush(WithAlpha(_palette.MutedText, 0x22));
+
+        // 播放键/上一首/下一首的图标是 TextBlock，颜色在创建时就定死了，
+        // 换主题必须重画一遍，否则浅色任务栏上会剩三个白字按钮。
+        _prevButton.Content = MakeIcon(Glyphs.Previous, 20);
+        _playButton.Content = MakeIcon(_snapshot.IsPlaying ? Glyphs.Pause : Glyphs.Play, 21);
+        _nextButton.Content = MakeIcon(Glyphs.Next, 20);
+        if (_iconLight != _palette.IsLight)
+        {
+            _iconLight = _palette.IsLight;
+            RebuildAgentIcon();
+        }
         _transport.Visibility = settings.ShowControls ? Visibility.Visible : Visibility.Collapsed;
-        _progressBar.Visibility = settings.ShowProgress ? Visibility.Visible : Visibility.Collapsed;
+        // 可见性交给 TickerOnTick 按「有没有播放进度」决定，这里不直接设 Visible，
+        // 否则会跟 ticker 里的折叠逻辑打架，出现一条没有播放也在的灰线。
+        _progressBar.Visibility = settings.ShowProgress && _snapshot.Duration > TimeSpan.Zero
+            ? Visibility.Visible
+            : Visibility.Collapsed;
         _time.Visibility = settings.ShowTime && settings.ShowProgress ? Visibility.Visible : Visibility.Collapsed;
         _coverBorder.Visibility = settings.ShowAlbumArt ? Visibility.Visible : Visibility.Collapsed;
 
-        var coverSize = Math.Max(16, Math.Round(Math.Min(ThicknessDip() - 6, ThicknessDip() * 0.78)));
+        // 面板只占任务栏 86% 高度，内容必须整体缩进这个框里，否则封面/文字会被裁掉。
+        var inner = Math.Max(12, ThicknessDip() - 4);
+        var coverSize = Math.Max(14, Math.Round(Math.Min(inner, inner * 0.96)));
         _coverBorder.Width = coverSize;
         _coverBorder.Height = coverSize;
-        _coverBorder.CornerRadius = new CornerRadius(Math.Min(settings.CoverCornerRadius, coverSize / 2));
-        _title.FontSize = Math.Max(10, Math.Round(12.5 * Math.Min(1.25, ThicknessDip() / 32)));
-        _artist.FontSize = Math.Max(9, Math.Round(10.5 * Math.Min(1.25, ThicknessDip() / 32)));
+
+        // 封面与文字之间留一点呼吸：圆形封面的视觉边界比矩形内切得更靠里，
+        // 原来右边距 0 时文字会像贴着圆边走。间距随面板厚度缩放。
+        var coverGap = Math.Round(Math.Max(6, inner * 0.22));
+        _coverBorder.Margin = new Thickness(0, 0, coverGap, 0);
+
+        // 封面固定画成正圆：圆角取边长一半。
+        // 圆形比圆角矩形在任务栏这种窄条里更「轻」，不会像贴着一个小方块，
+        // 也和 Win11 任务栏上应用图标那种柔和轮廓更搭。
+        _coverBorder.CornerRadius = new CornerRadius(coverSize / 2);
+        ClipCoverToCircle(coverSize / 2);
+
+        // 两行文字（标题 + 歌手/歌词）合计要能塞进 inner 高度。
+        var lineBudget = inner - 2;
+        var titleSize = Math.Max(9, Math.Min(13, lineBudget * 0.44));
+        var artistSize = Math.Max(8, Math.Min(11, lineBudget * 0.38));
+        _title.FontSize = Math.Round(titleSize);
+        _artist.FontSize = Math.Round(artistSize);
 
         // 任务栏右半段是托盘的固定地盘，永远碰不到；所以面板的右边距不该沿用左边距
         // （右边距大 → 内容被往左压、左边多出一截空白，看起来像"左边有个缺口"）。
         // 内容层的留白统一由 _content.Padding 控制，这里把旧的内边距清掉。
         _layout.Margin = new Thickness(0);
         _transport.Margin = new Thickness(0);
-        _likeButton.Margin = new Thickness(0);
         UpdateAgentBadge();
 
         ApplySnapshotToUi();
@@ -699,10 +1039,114 @@ public class MainWindow : Window
 
     public void ToggleVisibility() => SetVisible(!IsVisible);
 
+    private SettingsWindow? _settingsWindow;
+
     public void ShowSettingsWindow()
     {
-        var window = new SettingsWindow(_store, _media);
-        window.Show();
+        try
+        {
+            if (_settingsWindow is { IsVisible: true })
+            {
+                BringSettingsToFront();
+                return;
+            }
+
+            _settingsWindow = new SettingsWindow(_store, _media);
+            _settingsWindow.Closed += (_, _) => _settingsWindow = null;
+            _settingsWindow.Show();
+            BringSettingsToFront();
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"打开设置窗口失败：{ex}");
+            FluentDialog.Info("打开设置失败", ex.Message, this);
+        }
+    }
+
+    /// <summary>
+    /// 把设置窗口带到前台。
+    ///
+    /// 注意这里**只做一次普通激活**，不碰 z 序、不设 Topmost：
+    /// 之前用 SetForegroundWindow + SetWindowPos(HWND_TOP) 强行提最前，
+    /// 结果窗口会一直压在所有其它窗口上面，用户点别的窗口都点不动。
+    /// 窗口该不该在前面，交给系统按正常规则处理。
+    /// </summary>
+    public void BringSettingsToFront()
+    {
+        if (_settingsWindow is not { IsVisible: true } window)
+        {
+            return;
+        }
+
+        window.Activate();
+    }
+
+    private bool _seeking;
+    private double _seekRatio;
+
+    /// <summary>
+    /// 进度条按下：进入拖拽态。拖拽期间 ticker 不再覆盖填充宽度，
+    /// 否则每 100ms 就会被真实播放位置刷回去，手指一动进度条就"抢"。
+    /// </summary>
+    private void OnProgressMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_snapshot.Duration <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        // 面板挂成任务栏子窗口 + NOACTIVATE，默认拿不到键盘/鼠标捕获后的激活态，
+        // 这里必须显式 CaptureMouse，否则鼠标一移出 2px 高的进度条就丢了拖动。
+        if (!_progressBar.CaptureMouse())
+        {
+            return;
+        }
+
+        _seeking = true;
+        _seekRatio = RatioFromPoint(e.GetPosition(_progressBar).X);
+        _progressFill.Width = Math.Max(0, _progressBar.ActualWidth * _seekRatio);
+        _time.Text = $"{FormatTime(TimeSpan.FromTicks((long)(_snapshot.Duration.Ticks * _seekRatio)))}/{FormatTime(_snapshot.Duration)}";
+        e.Handled = true;
+    }
+
+    private void OnProgressMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_seeking)
+        {
+            return;
+        }
+
+        _seekRatio = RatioFromPoint(e.GetPosition(_progressBar).X);
+        _progressFill.Width = Math.Max(0, _progressBar.ActualWidth * _seekRatio);
+        _time.Text = $"{FormatTime(TimeSpan.FromTicks((long)(_snapshot.Duration.Ticks * _seekRatio)))}/{FormatTime(_snapshot.Duration)}";
+        e.Handled = true;
+    }
+
+    private void OnProgressMouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_seeking)
+        {
+            return;
+        }
+
+        _seeking = false;
+        _progressBar.ReleaseMouseCapture();
+        e.Handled = true;
+
+        var target = TimeSpan.FromTicks((long)(_snapshot.Duration.Ticks * _seekRatio));
+        Log.Info($"拖动进度条 → {FormatTime(target)}");
+        _ = ExecuteAsync(() => _media.SeekAsync(target));
+    }
+
+    private double RatioFromPoint(double x)
+    {
+        var width = _progressBar.ActualWidth;
+        if (width <= 0)
+        {
+            return 0;
+        }
+
+        return Math.Clamp(x / width, 0, 1);
     }
 
     public async Task ExecuteAsync(Func<Task> action)
@@ -770,11 +1214,184 @@ public class MainWindow : Window
         {
             _lastTrackKey = _snapshot.TrackKey;
             _scrollOffset = 0;
+            _currentLyrics = null;
+            _lyricTrackKey = null;
+            RequestLyrics();
         }
 
         ApplySnapshotToUi();
+        ApplyCompactMode(ShouldCompact());
         SetVisible(ShouldShow());
         TickerOnTick();
+    }
+
+    /// <summary>
+    /// 去要一份歌词：换歌时才发起，抓取在后台线程，回来后在 UI 线程挂上。
+    /// 「面板里显示歌词」的场合不弹短信封；「面板下方显示」才让歌词短信封出现。
+    /// </summary>
+    private void RequestLyrics()
+    {
+        if (_settings.LyricSource == LyricSource.Off || !_snapshot.HasTrack)
+        {
+            return;
+        }
+
+        var request = new LyricRequest(
+            _snapshot.Title,
+            _snapshot.Artist,
+            _snapshot.Album,
+            _snapshot.Duration,
+            _settings.LyricSource,
+            _settings.LyricLocalDirectory);
+
+        var trackKey = _snapshot.TrackKey;
+        _ = Task.Run(async () =>
+        {
+            var document = await _lyrics.GetAsync(request, CancellationToken.None).ConfigureAwait(false);
+            await Dispatcher.BeginInvoke(() =>
+            {
+                // 期间可能又换歌了，迟到的那份直接丢掉。
+                if (!string.Equals(trackKey, _snapshot.TrackKey, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                _currentLyrics = document;
+                _lyricTrackKey = trackKey;
+                _lastLyricText = null;
+                UpdateLyricNow();
+            });
+        });
+    }
+
+    /// <summary>定位当前该显示的那一行歌词。</summary>
+    private string CurrentLyricText()
+    {
+        if (_settings.LyricSource == LyricSource.Off || _currentLyrics is null || _currentLyrics.IsEmpty)
+        {
+            return string.Empty;
+        }
+
+        // 播放器暂停时 SMTC 的 position 会停在 0（网易云就是这样），
+        // 这时若直接用 position 取词，歌词永远停在第一行之前 —— 所以暂停时锚到当前行的起点，
+        // 让面板照样显示「此刻这首歌该唱到哪一句」。
+        // 第一行之前（开场前的空档）也别让面板空着：直接给第一行。
+        var position = _snapshot.ExtrapolatedPosition(DateTimeOffset.Now)
+                       + TimeSpan.FromMilliseconds(_settings.LyricOffsetMilliseconds);
+        if (!_snapshot.IsPlaying)
+        {
+            if (_pausedLyricIndex < 0)
+            {
+                _pausedLyricIndex = Math.Max(0, _currentLyrics.IndexAt(position));
+            }
+
+            position = _currentLyrics.Lines[_pausedLyricIndex].Timestamp;
+        }
+        else
+        {
+            _pausedLyricIndex = -1;
+            if (_currentLyrics.IndexAt(position) < 0)
+            {
+                position = _currentLyrics.Lines[0].Timestamp;
+            }
+        }
+
+        var text = _currentLyrics.TextAt(position);
+        return string.IsNullOrWhiteSpace(text) ? _currentLyrics.Lines[0].Text : text;
+    }
+
+    /// <summary>每 200ms 跟着播放进度刷新歌词。</summary>
+    private void UpdateLyricNow()
+    {
+        var text = CurrentLyricText();
+
+        if (string.Equals(text, _lastLyricText, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        Log.Debug($"歌词行：pos={_snapshot.ExtrapolatedPosition(DateTimeOffset.Now)} text='{text}' hasDoc={_currentLyrics is not null} lines={_currentLyrics?.Lines.Count} dur={_snapshot.Duration} playing={_snapshot.IsPlaying}");
+
+        if (_settings.LyricPlacement == LyricPlacement.InPanel)
+        {
+            // 面板里空间只够两行：有歌词时顶掉「歌手」，没歌词就还原歌手。
+            _lastLyricText = text;
+            _artist.Text = string.IsNullOrWhiteSpace(text)
+                ? (_snapshot.HasTrack
+                    ? (string.IsNullOrWhiteSpace(_snapshot.Artist) ? _snapshot.SourceFriendlyName : _snapshot.Artist)
+                    : (string.IsNullOrWhiteSpace(_snapshot.SourceAppId) ? "打开任意播放器开始播放" : _snapshot.SourceAppId))
+                : text;
+            _artist.Foreground = new SolidColorBrush(string.IsNullOrWhiteSpace(text) ? _palette.MutedText : _palette.Text);
+            return;
+        }
+
+        // 面板下方单独弹一条歌词短信封：只在行号变化时才刷新，避免每 200ms 重画。
+        if (string.IsNullOrWhiteSpace(text) || !ShouldShow())
+        {
+            if (_lyricFlyout is { IsVisible: true })
+            {
+                _lyricFlyout.Dismiss();
+            }
+
+            _lastLyricText = text;
+            return;
+        }
+
+        if (string.Equals(text, _lastLyricText, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastLyricText = text;
+        ShowLyricFlyout(text);
+    }
+
+    private void ShowLyricFlyout(string text)
+    {
+        var dark = SurfacesDark;
+        _lyricFlyout ??= new FlyoutWindow(dark);
+
+        // 播放没动时一直有歌词，但窗口不能每 200ms 重建；
+        // 同一句话就只更新正文，换了行才重画。
+        if (string.Equals(text, _lyricFlyoutText, StringComparison.Ordinal) && _lyricFlyout.IsVisible)
+        {
+            return;
+        }
+
+        _lyricFlyoutText = text;
+
+        var card = new NotificationSurface();
+        card.ApplyWindowsStyle(dark);
+        card.Child = new StackPanel
+        {
+            Children =
+            {
+                NotificationSurface.BuildHeader(
+                    string.IsNullOrWhiteSpace(_snapshot.SourceFriendlyName) ? "TaskbarPulse" : _snapshot.SourceFriendlyName,
+                    null,
+                    dark,
+                    "\u266A"),
+                new TextBlock
+                {
+                    Text = text,
+                    FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
+                    FontSize = Math.Max(13, _settings.LyricFontSize + 2),
+                    FontWeight = FontWeights.SemiBold,
+                    TextWrapping = TextWrapping.Wrap,
+                    Foreground = new SolidColorBrush(NotificationSurface.TextColor(dark)),
+                },
+            },
+        };
+
+        Log.Info($"歌词短信封：{text}");
+        _lyricFlyout.ShowCard(card);
+        _lyricFlyout.PlaceNear(
+            _taskbar.ToPanelDockRect(
+                (int)Math.Round(_settings.PanelWidth * WindowNative.GetDpiScale(_windowHandle)),
+                (int)Math.Max(12, Math.Round(_taskbar.Thickness * _settings.ThicknessRatio)),
+                0,
+                0),
+            _taskbar.Edge);
     }
 
     private void ApplySnapshotToUi()
@@ -805,21 +1422,63 @@ public class MainWindow : Window
         }
 
         ApplySurface();
-        _playButton.Content = snapshot.IsPlaying ? "\u23F8" : "\u25B6";
+        _playButton.Content = MakeIcon(snapshot.IsPlaying ? Glyphs.Pause : Glyphs.Play, 21);
         _playButton.IsEnabled = snapshot.CanPlayPause;
         _nextButton.IsEnabled = snapshot.CanNext;
         _prevButton.IsEnabled = snapshot.CanPrevious;
-        _likeButton.Content = _liked ? "\u2665" : "\u2661";
-        _likeButton.Foreground = new SolidColorBrush(_liked ? _palette.Accent : _palette.MutedText);
 
         UpdateTitleClip();
         TickerOnTick();
     }
 
+    /// <summary>
+    /// 把面板提到 z 序最前（仅 AppBar 模式）。
+    ///
+    /// Overlay 模式下面板已经挂成任务栏的**子窗口**（见 TaskbarChildHost），
+    /// 层次由 explorer 的窗口管理器负责；再调 TOPMOST 反而会把窗口从任务栏里摘出来，
+    /// 所以这里只对 AppBar 模式生效。
+    /// </summary>
+    private void EnsureOnTop()
+    {
+        if (_windowHandle == nint.Zero || !IsVisible || !ShouldShow())
+        {
+            return;
+        }
+
+        if (_settings.DockMode != DockMode.AppBar)
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        if (now - _zTopAt < 400)
+        {
+            return;
+        }
+
+        _zTopAt = now;
+        NativeMethods.SetWindowPos(
+            _windowHandle,
+            NativeMethods.HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE |
+            NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER);
+    }
+
     private void TickerOnTick()
     {
+        // 拖拽中不要覆盖用户手里的进度：松手后 PollAsync 会用真实位置校正回来。
+        if (_seeking)
+        {
+            return;
+        }
+
         var now = DateTimeOffset.Now;
-        if (_snapshot.Duration > TimeSpan.Zero && _settings.ShowProgress)
+        var hasProgress = _snapshot.Duration > TimeSpan.Zero;
+        if (hasProgress && _settings.ShowProgress)
         {
             var progress = _snapshot.Progress(now);
             var width = _progressBar.ActualWidth > 0 ? _progressBar.ActualWidth : Math.Max(40, Width - 16);
@@ -828,18 +1487,129 @@ public class MainWindow : Window
             {
                 _time.Text = $"{FormatTime(_snapshot.ExtrapolatedPosition(now))}/{FormatTime(_snapshot.Duration)}";
             }
+
+            if (_progressBar.Visibility != Visibility.Visible)
+            {
+                _progressBar.Visibility = Visibility.Visible;
+            }
         }
         else
         {
             _progressFill.Width = 0;
             _time.Text = string.Empty;
+
+            // 没有进度就把整条进度线藏起来：留着空轨道会变成一条横贯面板的灰线。
+            if (_progressBar.Visibility != Visibility.Collapsed)
+            {
+                _progressBar.Visibility = Visibility.Collapsed;
+            }
         }
+
+        // 歌词跟着播放进度走。没有歌词 / 关掉歌词时这里什么也不做。
+        UpdateLyricNow();
+
+        // 任务栏底色会自己变：切深浅主题、换壁纸（半透明任务栏）、开颜色滤镜。
+        // 光在启动/改设置时采一次不够 —— 那样切完主题面板会一直停在旧色上，
+        // 变成任务栏上的一块"补丁"。这里最多每 3 秒重采一次（一次截屏，代价很小）。
+        if (TaskbarSurface.AgeMilliseconds > 3000)
+        {
+            ApplySurface();
+            // 顺手把面板顶回兄弟窗口的最上层：explorer 换主题/换壁纸时会重建
+            // `Windows.UI.Composition.DesktopWindowContentBridge` 这个子窗口，
+            // 新建出来的那一层会盖在我们头上 —— 面板还在、可见、颜色也对，
+            // 但屏幕上什么都没有，和"根本没挂上去"一模一样。
+            EnsurePanelTop();
+        }
+    }
+
+    /// <summary>在任务栏客户区里把自己提到同层最上面（只对 WS_CHILD 有效）。</summary>
+    private void EnsurePanelTop()
+    {
+        if (_windowHandle == nint.Zero || !NativeMethods.IsWindow(_windowHandle))
+        {
+            return;
+        }
+
+        NativeMethods.SetWindowPos(
+            _windowHandle,
+            nint.Zero, // HWND_TOP
+            0, 0, 0, 0,
+            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+
+        // 任务栏重绘时会把我们这块像素直接抹掉，而 WPF 并不知道自己的画面被清了
+        // （它只在属性变化时重绘）。不主动作废一次视觉，面板就会一直是一块空白，
+        // 元素其实都在、日志也一切正常 —— 这是最难查的那类"看起来没在运行"。
+        InvalidateVisual();
+        _barBackground.InvalidateVisual();
     }
 
     private static string FormatTime(TimeSpan value) =>
         value.TotalHours >= 1 ? $"{(int)value.TotalHours}:{value.Minutes:00}:{value.Seconds:00}" : $"{value.Minutes}:{value.Seconds:00}";
 
-    private bool ShouldShow() => _settings.Enabled && (!_settings.HideWhenNoMedia || _snapshot.HasTrack);
+    private bool ShouldShow() => _settings.Enabled && (!_settings.HideWhenNoMedia || _snapshot.HasTrack || _settings.Agents.Enabled);
+
+    /// <summary>
+    /// 没有音乐时要收成「只剩助手按钮」的紧凑形态。
+    ///
+    /// 为什么不再整个藏起来：面板是用户点开完成通知、回到对话的唯一入口，
+    /// 藏掉它等于把通知入口一起关掉 —— 而通知恰恰是在「没在听歌」的时候最需要。
+    /// 所以「没播放内容时隐藏」的语义收窄为「只保留助手按钮」。
+    /// </summary>
+    private bool ShouldCompact()
+    {
+        if (!_settings.Enabled)
+        {
+            return false;
+        }
+
+        if (_snapshot.HasTrack)
+        {
+            return false;
+        }
+
+        // 用户关掉了「没有播放内容时隐藏」，就保持完整面板（空状态也照着显示）。
+        return _settings.HideWhenNoMedia;
+    }
+
+    /// <summary>切换紧凑形态：只留助手按钮，其余零件全部折叠，面板长度跟着缩到最小。</summary>
+    private void ApplyCompactMode(bool compact)
+    {
+        if (_compact == compact)
+        {
+            return;
+        }
+
+        _compact = compact;
+
+        var mediaVisibility = compact ? Visibility.Collapsed : Visibility.Visible;
+        _coverBorder.Visibility = mediaVisibility;
+        _titleCanvas.Visibility = mediaVisibility;
+
+        // 播放三键也必须一起收掉 —— 只藏封面和文字的话，
+        // 面板会缩到 34px 却把"上一首"露在外面，看起来像坏掉的按钮。
+        _prevButton.Visibility = mediaVisibility;
+        _playButton.Visibility = mediaVisibility;
+        _nextButton.Visibility = mediaVisibility;
+
+        if (compact)
+        {
+            _progressBar.Visibility = Visibility.Collapsed;
+        }
+
+        // 紧凑时左边距可以更小：只剩一个图标，多余的留白会让它看起来浮在中间。
+        _content.Padding = compact ? new Thickness(6, 2, 6, 2) : new Thickness(7, 2, 6, 2);
+
+        Log.Info(compact ? "没有播放内容，面板收成仅助手按钮" : "有播放内容，面板展开为完整形态");
+        Reposition();
+    }
+
+    /// <summary>紧凑形态下面板的长度（逻辑像素）：一个助手按钮 + 两侧内边距。</summary>
+    /// <summary>
+    /// 紧凑形态（只剩助手按钮）时面板的长度。
+    /// 34 → 40：按钮从 20 放大到 26，左右各 6 的留白 + 一圈余量，
+    /// 否则按钮右半边会被面板自身裁掉（截图里像半个图标）。
+    /// </summary>
+    private const double CompactPanelWidth = 40;
 
     private void SetVisible(bool visible)
     {
@@ -848,6 +1618,13 @@ public class MainWindow : Window
             if (!IsVisible)
             {
                 Show();
+            }
+
+            // 子窗口模式下 window.Hide() 会把窗口从任务栏的合成里摘掉，
+            // 再 Show() 时不重新挂回父窗口就会跑到屏幕左上角去。
+            if (_settings.DockMode == DockMode.Overlay)
+            {
+                TaskbarChildHost.Attach(_windowHandle, _taskbar.TaskbarHandle);
             }
 
             NativeMethods.SetWindowPos(
@@ -868,19 +1645,10 @@ public class MainWindow : Window
             return;
         }
 
-        if (_settings.DockMode == DockMode.AppBar)
-        {
-            return;
-        }
-
-        try
-        {
-            DragMove();
-        }
-        catch
-        {
-            // 拖动失败（例如鼠标未按下）时忽略。
-        }
+        // 面板是钉在任务栏上的，不支持拖动；之前这里调了 DragMove()，
+        // 一旦鼠标松开前被打断（点了按钮、切了前台）就抛 InvalidOperationException，
+        // 走 UI 线程兜底后整个窗口停止渲染 —— 表现为「面板变成一块空白条」。
+        e.Handled = false;
     }
 
     private void ActivatePlayer()
@@ -935,83 +1703,60 @@ public class MainWindow : Window
         return null;
     }
 
-    private async Task ToggleLikeAsync()
+    private void ShowContextMenu()
     {
-        var cfg = _settings.Netease;
-        if (!cfg.Enabled)
-        {
-            _likeButton.ToolTip = "喜欢功能需要先在设置里启用「网易云 OpenAPI」";
-            return;
-        }
+        // Win11 风格浮层菜单：自绘圆角卡片，避免 WPF 默认 ContextMenu 的 Win10 老外观。
+        var dark = SurfacesDark;
+        var flyout = new MenuFlyout(dark, onClosed: () => _menuFlyout = null);
+        var rect = _taskbar.ToPanelDockRect(
+            (int)Math.Round(_settings.PanelWidth * WindowNative.GetDpiScale(_windowHandle)),
+            Math.Max(12, (int)Math.Round(_taskbar.Thickness * _settings.ThicknessRatio)),
+            0, 0);
 
-        _likeButton.IsEnabled = false;
+        flyout
+            .Item("\uE8A7", IsVisible ? "隐藏面板" : "显示面板", ToggleVisibility)
+            .Item("\uE713", "设置…", ShowSettingsWindow)
+            .Separator()
+            .Item("\uE72C", "立即重新停靠", () => RefreshTaskbar())
+            .Item("\uE8B7", "打开数据目录", OpenDataDirectory)
+            .Separator()
+            .Item("\uE7E8", "退出 TaskbarPulse", () => Application.Current.Shutdown());
+
+        // 贴着面板下沿弹出；任务栏在底部时往上翻。
+        var anchorBottom = rect.Bottom / WindowNative.GetDpiScale(_windowHandle);
+        var anchorTop = rect.Top / WindowNative.GetDpiScale(_windowHandle);
+        var anchorRight = rect.Right / WindowNative.GetDpiScale(_windowHandle);
+        var screen = SystemParameters.WorkArea;
+        flyout.ShowAt(
+            Math.Min(anchorRight + 6, screen.Right - 240),
+            _taskbar.Edge == TaskbarEdge.Bottom ? Math.Max(screen.Top + 6, anchorTop - 240) : anchorBottom + 6);
+        _menuFlyout = flyout;
+    }
+
+    private void OpenDataDirectory()
+    {
         try
         {
-            // 先看 SMTC 里有没有现成的 ID，没有再按歌名+歌手搜。
-            var songId = NeteaseClient.TryParseSongId(_snapshot.SourceAppId, _snapshot.TrackKey);
-            if (songId <= 0)
-            {
-                songId = await _netease.ResolveSongIdAsync(cfg.ApiBaseUrl, cfg.Cookie, _snapshot.Title, _snapshot.Artist, CancellationToken.None)
-                    .ConfigureAwait(true);
-            }
-
-            if (songId <= 0)
-            {
-                _likeButton.ToolTip = "在网易云里找不到这首歌";
-                return;
-            }
-
-            var target = !_liked;
-            var result = await _netease.SetLikeAsync(cfg.ApiBaseUrl, cfg.Cookie, songId, target, CancellationToken.None)
-                .ConfigureAwait(true);
-            if (result.Ok)
-            {
-                _liked = target;
-                _likeButton.Content = _liked ? "\u2665" : "\u2661";
-                _likeButton.Foreground = new SolidColorBrush(_liked ? _palette.Accent : _palette.MutedText);
-                _likeButton.ToolTip = _liked ? $"已加入我喜欢的音乐（{songId}）" : $"已取消红心（{songId}）";
-            }
-            else
-            {
-                _likeButton.ToolTip = $"操作失败：{result.Message}";
-                Log.Warn($"网易云喜欢失败：{result.Message}");
-            }
+            var dir = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "TaskbarPulse");
+            Directory.CreateDirectory(dir);
+            Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true });
         }
         catch (Exception ex)
         {
-            Log.Warn($"网易云喜欢异常：{ex.Message}");
-            _likeButton.ToolTip = "操作失败，详见日志";
+            Log.Warn($"打开数据目录失败：{ex.Message}");
         }
-        finally
-        {
-            _likeButton.IsEnabled = true;
-        }
-    }
-
-    private void ShowContextMenu()
-    {
-        var menu = new ContextMenu();
-        var toggle = new MenuItem { Header = IsVisible ? "隐藏面板" : "显示面板" };
-        toggle.Click += (_, _) => ToggleVisibility();
-        menu.Items.Add(toggle);
-
-        var settings = new MenuItem { Header = "设置…" };
-        settings.Click += (_, _) => ShowSettingsWindow();
-        menu.Items.Add(settings);
-
-        var exit = new MenuItem { Header = "退出 TaskbarPulse" };
-        exit.Click += (_, _) => Application.Current.Shutdown();
-        menu.Items.Add(exit);
-
-        menu.IsOpen = true;
     }
 
     private void SetHover(bool hover)
     {
-        if (_barBackground.Background is not SolidColorBrush && !hover)
+        if (_hoverActive == hover)
         {
             return;
         }
+
+        _hoverActive = hover;
 
         // 悬停不再靠描边（那是"窗口"的语汇），而是把底色整体提亮一档，
         // 像任务栏图标被鼠标扫到时那种微妙变化。
@@ -1020,45 +1765,11 @@ public class MainWindow : Window
 
     private void AnimateSurfaceBrightness(bool hover)
     {
-        var target = hover ? 0.10 : 0.0;
-        var brush = _barBackground.Background as LinearGradientBrush;
-        if (brush is null)
-        {
-            if (_barBackground.Background is SolidColorBrush solid)
-            {
-                _barBackground.Background = new SolidColorBrush(
-                    Blend(solid.Color, Colors.White, target));
-            }
-
-            return;
-        }
-
+        // 底色现在是纯平铺实色，悬停时整条提亮一档即可（不再做渐变动画，
+        // 渐变在 DWM 合成下会被叠成一坨雾）。
         var baseColor = TaskbarSurface.Current;
-        var lit = Blend(baseColor, Colors.White, target);
-        var fade = Color.FromArgb(0x00, lit.R, lit.G, lit.B);
-        var stops = new (double Offset, Color Color)[]
-        {
-            (0.00, lit),
-            (0.70, lit),
-            (1.00, fade),
-        };
-
-        var animated = new LinearGradientBrush
-        {
-            StartPoint = new System.Windows.Point(0, 0.5),
-            EndPoint = new System.Windows.Point(1, 0.5),
-        };
-        foreach (var (offset, color) in stops)
-        {
-            animated.GradientStops.Add(new GradientStop(color, offset));
-        }
-
-        var duration = TimeSpan.FromMilliseconds(120);
-        animated.BeginAnimation(
-            Brush.OpacityProperty,
-            new DoubleAnimation(0, 1, duration) { FillBehavior = FillBehavior.Stop });
-
-        _barBackground.Background = animated;
+        _barBackground.Background = new SolidColorBrush(
+            Blend(baseColor, Colors.White, hover ? 0.06 : 0.0));
     }
 
     private static Color Blend(Color baseColor, Color over, double amount)
@@ -1149,16 +1860,52 @@ public class MainWindow : Window
     /// </summary>
     private void ApplySurface()
     {
-        var taskbarColor = TaskbarSurface.Sample(out var age);
-        if (age > TaskbarSurface.AgeMilliseconds || _surfaceColor != taskbarColor)
+        var taskbarColor = TaskbarSurface.Sample(out var age, _windowHandle);
+        // 采样是每次调用都真截屏，所以只要颜色变了就接受；另外超过 2 秒也强制刷一遍，
+        // 否则「任务栏从深色切成浅色、但恰好落在同一个色值上」这种边缘情况会卡住。
+        if (age > 2000 || _surfaceColor != taskbarColor)
         {
             _surfaceColor = taskbarColor;
-            TaskbarSurface.AcceptSample(taskbarColor, _palette == PanelPalette.Light);
+            TaskbarSurface.AcceptSample(taskbarColor, IsLightColor(taskbarColor));
         }
 
         var baseColor = TaskbarSurface.Current;
         var solid = _settings.DockMode == DockMode.AppBar;
-        _barBackground.Background = TaskbarSurface.BuildBackdrop(baseColor, solid, _settings.PanelWidth);
+
+        // 采样出来的深浅和当前调色板不一致时重算整套配色。
+        // 典型场景：用户切主题 —— 系统主题变化事件比任务栏真正重绘早一步，
+        // 那一刻读到的还是旧底色，于是面板换了浅色底却仍是白字（浅底白字等于看不见）。
+        // 等下一轮采样看到真正的浅色底，再回头把调色板补齐。
+        if (_settings.FollowSystemTheme && !_paletteSyncing
+            && IsLightColor(baseColor) != _palette.IsLight)
+        {
+            _paletteSyncing = true;
+            try
+            {
+                Log.Debug($"面板底色与调色板不一致，重算配色（底色={baseColor}）");
+                ApplySettings(_settings, reposition: false);
+            }
+            finally
+            {
+                _paletteSyncing = false;
+            }
+
+            return;
+        }
+
+        var backdrop = TaskbarSurface.BuildBackdrop(baseColor, solid, _settings.PanelWidth);
+        Log.Debug($"面板底色：采样={baseColor} 实测={taskbarColor} 调色板={(IsLightColor(baseColor) ? "浅" : "深")}");
+
+        // 悬停时整块提亮 6%：这个值必须很小，否则面板会从任务栏里"浮"出来。
+        if (_hoverActive)
+        {
+            backdrop = new SolidColorBrush(Blend(baseColor, Colors.White, 0.06));
+        }
+
+        if (backdrop is not null)
+        {
+            _barBackground.Background = backdrop;
+        }
 
         // 横向任务栏时面板必须**铺满整条高度、直角**：任务栏本身就是这么一条通栏，
         // 面板一旦圆角，边角就会露出下面的壁纸，立刻变成"贴上去的小卡片"。
@@ -1166,29 +1913,6 @@ public class MainWindow : Window
         _barBackground.CornerRadius = _taskbar.IsVertical && !solid
             ? new CornerRadius(0, 8, 8, 0)
             : new CornerRadius(0);
-
-        // 封面毛玻璃只在"有图可模糊"时轻轻垫一层，不参与不透明度计算。
-        if (_settings.UseArtworkBackground && _snapshot.Artwork is { Length: > 0 })
-        {
-            var blurred = ArtworkCache.BlurredBackground(_snapshot.Artwork, _snapshot.ArtworkKey, 64, 64);
-            if (blurred is not null)
-            {
-                _artworkLayer.Visibility = Visibility.Visible;
-                _artworkLayer.Opacity = 0.18;
-                _artworkLayer.Background = new ImageBrush(blurred)
-                {
-                    Stretch = Stretch.UniformToFill,
-                };
-            }
-            else
-            {
-                _artworkLayer.Visibility = Visibility.Collapsed;
-            }
-        }
-        else
-        {
-            _artworkLayer.Visibility = Visibility.Collapsed;
-        }
 
         // 贴在任务栏上的窗口不需要投影：任务栏本身已经是画面最上层，
         // 加影子反而会让边缘"浮"起来。
@@ -1236,15 +1960,18 @@ public class MainWindow : Window
     /// </summary>
     private static PanelPalette WithAccent(PanelPalette source, Color accent)
     {
-        var ink = TaskbarSurface.Ink;
-        var light = ink.R > 0x80;
+        // 只换强调色，其余（深浅、文字、悬停）沿用调用方已经定好的那套。
+        // 以前这里又用 `TaskbarSurface.Ink` 重新判一次深浅，而 Ink 在启动初期还是
+        // 默认的浅色值 —— 结果浅色任务栏上拿到「浅色面板 + 白色文字」，
+        // 歌名直接看不见。深浅判定只该有一个入口。
         return new PanelPalette
         {
+            IsLight = source.IsLight,
             Accent = accent,
-            Text = light ? Color.FromRgb(0xF3, 0xF6, 0xFB) : Color.FromRgb(0x1A, 0x1D, 0x22),
-            MutedText = light ? Color.FromRgb(0x9C, 0xA7, 0xB8) : Color.FromRgb(0x5F, 0x69, 0x77),
-            Hover = light ? Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x1F, 0x00, 0x00, 0x00),
-            Pressed = light ? Color.FromArgb(0x4D, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x38, 0x00, 0x00, 0x00),
+            Text = source.Text,
+            MutedText = source.MutedText,
+            Hover = source.Hover,
+            Pressed = source.Pressed,
         };
     }
 
@@ -1264,20 +1991,73 @@ public class MainWindow : Window
         return dpi <= 0 ? 1.0 : dpi / 96.0;
     }
 
-    private static Button CreateIconButton(string glyph, double size)
+    /// <summary>
+    /// Win11 媒体控件样式的图标按钮：Fluent Icons 字形 + 圆形悬停底。
+    /// 原来是「⏮ ▶ ⏭ ♡」这些 Unicode 符号，在 1.25 缩放下边缘发毛、粗细也不一致。
+    /// </summary>
+    private Button CreateIconButton(string glyph, double size)
     {
         var button = new Button
         {
-            Content = glyph,
             Width = size,
             Height = size,
-            FontSize = size * 0.55,
             Padding = new Thickness(0),
             BorderThickness = new Thickness(0),
             Background = Brushes.Transparent,
             Focusable = false,
+            Cursor = Cursors.Hand,
             VerticalAlignment = VerticalAlignment.Center,
+            Template = BuildCircularButtonTemplate(),
+            Content = MakeIcon(glyph, size),
         };
         return button;
     }
+
+    /// <summary>
+    /// 生成一个图标 TextBlock。尺寸不变时直接复用，避免每帧换 Content 引发重新布局。
+    ///
+    /// 颜色取自当前调色板（不再是写死的深色主题白字）：浅色任务栏上必须换深色字，
+    /// 否则播放键是白底白字，等于没有按钮。
+    /// </summary>
+    private TextBlock MakeIcon(string glyph, double size) => new()
+    {
+        Text = glyph,
+        FontFamily = Fluent.IconFont,
+        FontSize = Math.Round(size * 0.58),
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Center,
+        Foreground = new SolidColorBrush(_palette.Text),
+    };
+
+    /// <summary>圆形悬停底（Win11 播放器、音量滑块的按钮都是这个手感）。</summary>
+    private static ControlTemplate BuildCircularButtonTemplate()
+    {
+        var border = new FrameworkElementFactory(typeof(Border), "Background");
+        border.SetValue(Border.CornerRadiusProperty, new CornerRadius(100));
+        border.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+
+        var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+        presenter.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        presenter.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+        border.AppendChild(presenter);
+
+        var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
+
+        var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+        hover.Setters.Add(new Setter(Border.BackgroundProperty,
+            Fluent.Brush(Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF)), "Background"));
+        template.Triggers.Add(hover);
+
+        var pressed = new Trigger { Property = ButtonBase.IsPressedProperty, Value = true };
+        pressed.Setters.Add(new Setter(Border.BackgroundProperty,
+            Fluent.Brush(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF)), "Background"));
+        template.Triggers.Add(pressed);
+
+        var disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+        disabled.Setters.Add(new Setter(UIElement.OpacityProperty, 0.4));
+        template.Triggers.Add(disabled);
+
+        return template;
+    }
 }
+

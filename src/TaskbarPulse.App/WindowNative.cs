@@ -34,6 +34,118 @@ public static class WindowNative
 }
 
 /// <summary>
+/// 让系统标题栏跟着我们的深浅走。
+///
+/// 不设的话，用户把「默认应用模式」设成深色、但「Windows 模式」设成浅色时，
+/// 我们的深色窗口会顶一条白色标题栏；反过来关了「跟随系统」也会不搭。
+/// 这个属性不改变客户区，只让 non-client 区域（标题栏/边框）用深色画。
+/// </summary>
+public static class WindowTheme
+{
+    // 20 是 Win10 2004+ / Win11 的属性号，19 是更早的编号，两个都试一遍。
+    private const int DwmwaUseImmersiveDarkMode = 20;
+    private const int DwmwaUseImmersiveDarkModeLegacy = 19;
+
+    public static void Apply(nint hwnd, bool dark)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        var value = dark ? 1 : 0;
+        if (DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, ref value, sizeof(int)) != 0)
+        {
+            _ = DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkModeLegacy, ref value, sizeof(int));
+        }
+    }
+
+    [DllImport("dwmapi.dll", SetLastError = true)]
+    private static extern int DwmSetWindowAttribute(nint hwnd, int attribute, ref int value, int size);
+}
+
+/// <summary>
+/// 用一个「不透明 + DWM 圆角」的窗口，换回 ClearType。
+///
+/// WPF 的 <c>AllowsTransparency=true</c> 会把窗口变成 WS_EX_LAYERED，而系统在分层窗口上
+/// 一律禁用 ClearType，只剩灰度抗锯齿 —— 小字号在深色底上看起来就是「糊」。
+/// 改成不透明窗口后我们自己画不出圆角外的透明区域，但 Win11 的 DWM 能替我们把窗口
+/// 四角磨圆（DWMWA_WINDOW_CORNER_PREFERENCE），弧度还是带抗锯齿的。
+/// </summary>
+public static class WindowCorners
+{
+    private const int DwmwaWindowCornerPreference = 33;
+    private const int DwmwaBorderColor = 34;
+
+    public static void Apply(nint hwnd, bool round = true)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        // 注意：这里**不要**加 WS_THICKFRAME。
+        // 试过——加上之后 DWM 依然不给磨圆，反而让窗口多出 7~8px 的不可见边框，
+        // GetWindowRect 把边框算进去、WPF 内容整体内缩，卡片位置和尺寸全歪。
+        // 圆角改由 ApplyRoundedRegion 真正剪出来。
+
+        // DWMWCP_ROUND = 2（小圆角，8px 左右，和 Win11 浮层一致）
+        var preference = round ? 2 : 1;
+        _ = DwmSetWindowAttribute(hwnd, DwmwaWindowCornerPreference, ref preference, sizeof(int));
+
+        // 不透明窗口默认会有一圈 1px 的强调色边框，浮层不需要，涂成「无边框」。
+        var none = unchecked((int)0xFFFFFFFE);
+        _ = DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref none, sizeof(int));
+    }
+
+    private const long WsThickFrame = 0x00040000L;
+
+    /// <summary>
+    /// 用窗口区域（region）真的把四角剪掉。
+    ///
+    /// 实测在这台机器上，无边框 WS_POPUP 窗口即使设了 DWMWA_WINDOW_CORNER_PREFERENCE，
+    /// DWM 也不给磨圆（8 倍放大后角仍是直角）。所以改用 SetWindowRgn：形状是硬的
+    /// （没有 alpha 抗锯齿），但 8px 的小圆角在深色底上看不出锯齿，
+    /// 换来的是窗口可以不透明、文字能用 ClearType。
+    /// 尺寸由调用方传（WPF 的 ActualWidth/Height × DPI），**不要用 GetWindowRect**：
+    /// 那个矩形可能把 DWM 的不可见边框算进去，剪出来会偏大。
+    /// 窗口尺寸变化后必须重设，否则区域保持旧尺寸。
+    /// </summary>
+    public static void ApplyRoundedRegion(nint hwnd, int widthPx, int heightPx, int radiusPx)
+    {
+        if (hwnd == IntPtr.Zero || radiusPx <= 0 || widthPx <= 0 || heightPx <= 0)
+        {
+            return;
+        }
+
+        // +1：CreateRoundRectRgn 的右/下是开区间，不加会把最外一列像素剪掉。
+        var region = CreateRoundRectRgn(0, 0, widthPx + 1, heightPx + 1, radiusPx * 2, radiusPx * 2);
+        if (region == IntPtr.Zero)
+        {
+            return;
+        }
+
+        // SetWindowRgn 成功时由系统接管 region，不需要（也不能）自己删。
+        if (SetWindowRgn(hwnd, region, true) == 0)
+        {
+            _ = DeleteObject(region);
+        }
+    }
+
+    [DllImport("gdi32.dll")]
+    private static extern nint CreateRoundRectRgn(int left, int top, int right, int bottom, int ellipseWidth, int ellipseHeight);
+
+    [DllImport("user32.dll")]
+    private static extern int SetWindowRgn(nint hwnd, nint region, bool redraw);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(nint obj);
+
+    [DllImport("dwmapi.dll", SetLastError = true)]
+    private static extern int DwmSetWindowAttribute(nint hwnd, int attribute, ref int value, int size);
+}
+
+/// <summary>
 /// 任务栏变化监听：WinEvent 钩子（任务栏移动/改尺寸/重生）+ 定时兜底。
 /// 用户把任务栏从顶部拖到底部/侧边时，explorer 不一定广播 WM_SETTINGCHANGE，
 /// 所以两条路一起走。

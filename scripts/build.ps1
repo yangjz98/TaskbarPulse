@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     编译并打包 TaskbarPulse。
@@ -53,6 +53,12 @@ if ($LASTEXITCODE -ne 0) { throw "发布失败" }
 
 Copy-Item (Join-Path $root 'README.md') $outDir -Force
 Copy-Item (Join-Path $root 'LICENSE') $outDir -Force -ErrorAction SilentlyContinue
+
+# 协议文档跟着发行包走：用户想给自己写的脚本接通知时，不用回仓库翻。
+$docsDir = Join-Path $outDir 'docs'
+New-Item -ItemType Directory -Path $docsDir -Force | Out-Null
+$agentDoc = Join-Path $root 'docs\agent-events.md'
+if (Test-Path $agentDoc) { Copy-Item $agentDoc $docsDir -Force }
 
 if (-not $NoZip) {
     $zip = Join-Path $distRoot "TaskbarPulse-$Version-win-x64.zip"

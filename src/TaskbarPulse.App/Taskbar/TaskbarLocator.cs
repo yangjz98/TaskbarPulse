@@ -31,6 +31,53 @@ public static class TaskbarLocator
         return list;
     }
 
+    /// <summary>
+    /// 找指定显示器上的任务栏窗口。
+    ///
+    /// 多屏时每块屏都有自己的任务栏：主屏是 `Shell_TrayWnd`，
+    /// 其余屏各有一个 `Shell_SecondaryTrayWnd`。面板要贴到「用户选的那块屏」，
+    /// 就必须先按显示器筛出那个窗口，不能一律用主任务栏。
+    ///
+    /// 找不到匹配屏幕的任务栏时退回主任务栏 —— 宁可位置不对，也好过面板直接消失。
+    /// </summary>
+    public static nint FindTaskbarForMonitor(MonitorInfo monitor)
+    {
+        var candidates = FindTaskbarWindows();
+        if (candidates.Count == 0)
+        {
+            return nint.Zero;
+        }
+
+        // 先按显示器句柄精确匹配（同一个 MONITORINFOEXW 的 szDevice 更稳，但句柄最直接）。
+        foreach (var candidate in candidates)
+        {
+            var handle = NativeMethods.MonitorFromWindow(candidate, NativeMethods.MONITOR_DEFAULTTONEAREST);
+            if (MonitorMethods.TryGetMonitorFull(handle, out var info) &&
+                !string.IsNullOrWhiteSpace(monitor.Device) &&
+                string.Equals(info.szDevice, monitor.Device, StringComparison.OrdinalIgnoreCase))
+            {
+                return candidate;
+            }
+        }
+
+        // 次选：比较任务栏矩形是否落在该显示器范围内。
+        foreach (var candidate in candidates)
+        {
+            if (NativeMethods.GetWindowRect(candidate, out var rect))
+            {
+                var centerX = monitor.Bounds.Left + (monitor.Bounds.Width / 2);
+                var centerY = monitor.Bounds.Top + (monitor.Bounds.Height / 2);
+                if (centerX >= rect.Left && centerX <= rect.Right &&
+                    centerY >= monitor.Bounds.Top - rect.Height && centerY <= monitor.Bounds.Bottom + rect.Height)
+                {
+                    return candidate;
+                }
+            }
+        }
+
+        return candidates[0];
+    }
+
     /// <summary>探测某个任务栏窗口当前的几何信息。</summary>
     public static TaskbarSnapshot Describe(nint taskbarHandle)
     {
@@ -138,7 +185,7 @@ public static class TaskbarLocator
     /// 所以改成**面板让位**：面板从起端开始长，长度上限是中间内容区的最左边界。
     /// </summary>
     /// <returns>内容区起点（屏幕物理像素）；找不到可识别的子窗口时返回 null。</returns>
-    public static int? MeasureContentLead(nint taskbarHandle, TaskbarSnapshot snapshot)
+    public static int? MeasureContentLead(nint taskbarHandle, TaskbarSnapshot snapshot, nint ignoreChild = default)
     {
         if (taskbarHandle == nint.Zero || !snapshot.IsValid)
         {
@@ -154,24 +201,42 @@ public static class TaskbarLocator
         var child = NativeMethods.GetWindow(taskbarHandle, NativeMethods.GW_CHILD);
         while (child != nint.Zero)
         {
-            if (NativeMethods.IsWindowVisible(child) &&
-                NativeMethods.GetWindowRect(child, out var rect) &&
-                NativeMethods.GetClientRect(child, out var client) &&
-                client.Width > 0 && client.Height > 0)
+            // 跳过面板自己。
+            //
+            // 面板是用 SetParent 挂成任务栏子窗口的，于是它也出现在这条枚举里 ——
+            // 而它贴在起端（x≈8），会被当成"内容区最左边界"，
+            // 量出来的 lead 就是 8，随后 available 变成负数，
+            // 避让计算永远判定"没空间"、直接回落到设置宽度。
+            // 否则就是把面板自己当成了障碍物。
+            if (child != ignoreChild)
             {
-                // 用客户区判断"这条窗口是不是内容宿主"：外框矩形可能是虚拟化的大数。
-                var childThickness = snapshot.IsVertical ? client.Width : client.Height;
-                var childSpan = snapshot.IsVertical ? client.Height : client.Width;
-                var isHost = childSpan >= axisThickness * 20;
+                var className = ClassNameOf(child);
 
-                // 太薄的是任务栏边框/阴影，不是内容。
-                if (!isHost && childThickness > axisThickness / 3)
+                // 开始按钮在 Win11 里不是"可见窗口"：真正的绘制由
+                // Windows.UI.Composition.DesktopWindowContentBridge 合成，
+                // Start 只是个占位子窗口（IsWindowVisible 返回 false）。
+                // 但它的矩形是准的，必须算进去 —— 否则面板会一路长过去把开始按钮盖掉。
+                var occupiesSpace = NativeMethods.IsWindowVisible(child) || IsKnownContentClass(className);
+
+                if (occupiesSpace &&
+                    NativeMethods.GetWindowRect(child, out var rect) &&
+                    NativeMethods.GetClientRect(child, out var client) &&
+                    client.Width > 0 && client.Height > 0)
                 {
-                    var childStart = snapshot.IsVertical ? rect.Top : rect.Left;
-                    var childEnd = snapshot.IsVertical ? rect.Bottom : rect.Right;
-                    if (childStart >= axisOrigin - 2 && childEnd <= axisLimit + 2 && childStart < lead)
+                    // 用客户区判断"这条窗口是不是内容宿主"：外框矩形可能是虚拟化的大数。
+                    var childThickness = snapshot.IsVertical ? client.Width : client.Height;
+                    var childSpan = snapshot.IsVertical ? client.Height : client.Width;
+                    var isHost = childSpan >= axisThickness * 20;
+
+                    // 太薄的是任务栏边框/阴影，不是内容。
+                    if (!isHost && childThickness > axisThickness / 3)
                     {
-                        lead = childStart;
+                        var childStart = snapshot.IsVertical ? rect.Top : rect.Left;
+                        var childEnd = snapshot.IsVertical ? rect.Bottom : rect.Right;
+                        if (childStart >= axisOrigin - 2 && childEnd <= axisLimit + 2 && childStart < lead)
+                        {
+                            lead = childStart;
+                        }
                     }
                 }
             }
@@ -180,6 +245,18 @@ public static class TaskbarLocator
         }
 
         return lead == int.MaxValue ? null : lead;
+    }
+
+    /// <summary>任务栏上「可能不可见但确实占位」的子窗口类名。</summary>
+    private static bool IsKnownContentClass(string className) =>
+        className is "Start" or "ReBarWindow32" or "TrayNotifyWnd";
+
+    private static string ClassNameOf(nint hwnd)
+    {
+        var buffer = new System.Text.StringBuilder(64);
+        return NativeMethods.GetClassNameW(hwnd, buffer, buffer.Capacity) > 0
+            ? buffer.ToString()
+            : string.Empty;
     }
 
     /// <summary>

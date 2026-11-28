@@ -1,4 +1,4 @@
-using System.Collections.ObjectModel;
+﻿using System.Collections.ObjectModel;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -22,6 +22,20 @@ public enum DockMode
     Overlay = 1,
 }
 
+/// <summary>
+/// 面板显示在哪块屏幕上。
+/// 多屏用户经常把「看视频的屏」和「工作的屏」分开，
+/// 所以这里不做成「跟随鼠标」这种玄学规则，直接让用户挑一块。
+/// </summary>
+public enum MonitorChoice
+{
+    /// <summary>主显示器（默认）。</summary>
+    Primary = 0,
+
+    /// <summary>指定某一块屏幕，索引存在 <see cref="AppSettings.PanelMonitorIndex"/>。</summary>
+    Specific = 1,
+}
+
 public sealed class AppSettings
 {
     public const string DefaultAccent = "#31A0F0";
@@ -33,6 +47,12 @@ public sealed class AppSettings
 
     /// <summary>停靠方式。</summary>
     public DockMode DockMode { get; set; } = DockMode.Overlay;
+
+    /// <summary>面板显示在哪块屏幕。</summary>
+    public MonitorChoice PanelMonitor { get; set; } = MonitorChoice.Primary;
+
+    /// <summary>当 <see cref="PanelMonitor"/> 为 Specific 时使用的显示器索引（0 起）。</summary>
+    public int PanelMonitorIndex { get; set; } = 0;
 
     /// <summary>贴住哪一侧；Unknown 表示跟随任务栏所在边。</summary>
     public TaskbarEdge EdgeHint { get; set; } = TaskbarEdge.Unknown;
@@ -53,8 +73,6 @@ public sealed class AppSettings
 
     public bool ShowControls { get; set; } = true;
 
-    public bool ShowLikeButton { get; set; } = true;
-
     public bool ScrollTitle { get; set; } = true;
 
     public double ScrollSpeed { get; set; } = 0.6;
@@ -70,9 +88,7 @@ public sealed class AppSettings
 
     public bool FollowSystemTheme { get; set; } = true;
 
-    public bool UseArtworkBackground { get; set; } = true;
-
-    public double CoverCornerRadius { get; set; } = 6;
+    // UseArtworkBackground 已废弃并删除：面板只平铺任务栏本色，不再垫封面图。
 
     public bool DoubleClickToOpenPlayer { get; set; } = true;
 
@@ -81,8 +97,20 @@ public sealed class AppSettings
     /// <summary>忽略的媒体源 AppUserModelId 片段（不区分大小写）。</summary>
     public List<string> IgnoredApps { get; set; } = [];
 
-    /// <summary>网易云音乐 OpenAPI 相关设置。</summary>
-    public NeteaseSettings Netease { get; set; } = new();
+    /// <summary>歌词来源：自动（联网找）/ 本地文件 / 关闭。</summary>
+    public LyricSource LyricSource { get; set; } = LyricSource.Auto;
+
+    /// <summary>歌词在面板里的位置：代替歌手行，或在面板下方单独弹出。</summary>
+    public LyricPlacement LyricPlacement { get; set; } = LyricPlacement.InPanel;
+
+    /// <summary>歌词行偏移（毫秒），正数表示歌词提前显示。</summary>
+    public int LyricOffsetMilliseconds { get; set; }
+
+    /// <summary>歌词字号（相对面板高度缩放后仍受此上限约束）。</summary>
+    public double LyricFontSize { get; set; } = 11;
+
+    /// <summary>本地歌词目录（LyricSource.Local 时使用，按「歌名 - 歌手.lrc」查找）。</summary>
+    public string LyricLocalDirectory { get; set; } = string.Empty;
 
     /// <summary>AI 助手（dsh / ChatGPT / 豆包…）完成对话时的提醒设置。</summary>
     public AgentSettings Agents { get; set; } = new();
@@ -90,10 +118,22 @@ public sealed class AppSettings
     /// <summary>被点开过的最近事件块数上限（内存里，不落盘）。</summary>
     public int RecentEvents { get; set; } = 20;
 
+    /// <summary>写详细日志（歌词取词、媒体轮询等高频信息）。排查问题时打开。</summary>
+    public bool Verbose { get; set; }
+
+    /// <summary>
+    /// 深拷贝。走反射序列化而不是源生成上下文：
+    /// Options 里加了 JsonStringEnumConverter，会连带把（不想暴露的）元数据也拉进来，
+    /// 所以这里用独立的一份选项，跟 SettingsStore 保持一致。
+    /// </summary>
     public AppSettings Clone()
     {
-        var json = JsonSerializer.Serialize(this, SettingsJsonContext.Default.AppSettings);
-        return JsonSerializer.Deserialize(json, SettingsJsonContext.Default.AppSettings)!;
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            Converters = { new JsonStringEnumConverter() },
+        };
+        var json = JsonSerializer.Serialize(this, options);
+        return JsonSerializer.Deserialize<AppSettings>(json, options) ?? new AppSettings();
     }
 }
 
@@ -118,11 +158,49 @@ public sealed class AgentSettings
     /// <summary>气泡停留秒数。</summary>
     public double PopupSeconds { get; set; } = 10;
 
+    /// <summary>气泡在哪块屏幕上弹出（与面板屏幕相互独立）。</summary>
+    public MonitorChoice PopupMonitor { get; set; } = MonitorChoice.Primary;
+
+    /// <summary>当 <see cref="PopupMonitor"/> 为 Specific 时使用的显示器索引（0 起）。</summary>
+    public int PopupMonitorIndex { get; set; } = 0;
+
     /// <summary>要把哪些来源的通知显示出来（小写匹配；空表示全部）。</summary>
     public List<string> Sources { get; set; } = ["dsh", "chatgpt", "doubao"];
 
+    /// <summary>
+    /// 每个助手的显示开关（键是 <c>AgentApp.Id</c>）。
+    ///
+    /// **键不存在 = 自动**：装了（找得到 exe 或进程在跑）就显示，没装就不显示。
+    /// 这样默认行为是"只列出本机真有的助手"，用户也可以手动把某个强行打开或关掉，
+    /// 比如没装豆包的人不想在卡片里看到一行灰着的「豆包 未启动」。
+    /// </summary>
+    public Dictionary<string, bool> AgentVisibility { get; set; } = [];
+
     /// <summary>点击通知时的默认动作。</summary>
     public AgentClickAction ClickAction { get; set; } = AgentClickAction.ActivateWindow;
+}
+
+/// <summary>歌词在面板里的显示位置。</summary>
+public enum LyricPlacement
+{
+    /// <summary>直接顶掉面板里的「歌手」那一行：任务栏高度有限，这样不额外占空间（默认）。</summary>
+    InPanel = 0,
+
+    /// <summary>面板下方单独弹一条歌词浮层，可以同时看到歌名和歌词。</summary>
+    Below = 1,
+}
+
+/// <summary>歌词从哪来。</summary>
+public enum LyricSource
+{
+    /// <summary>先找本地 .lrc，再用网易云 / 酷狗 / LRCLIB 联网找（默认）。</summary>
+    Auto = 0,
+
+    /// <summary>只用本地歌词目录里的 .lrc。</summary>
+    Local = 1,
+
+    /// <summary>关掉歌词，面板保持原样。</summary>
+    Off = 2,
 }
 
 /// <summary>点通知时做什么。</summary>
@@ -138,35 +216,12 @@ public enum AgentClickAction
     Dismiss = 2,
 }
 
-/// <summary>网易云音乐 OpenAPI 设置。</summary>
-public sealed class NeteaseSettings
-{
-    /// <summary>是否启用「喜欢/红心」等网易云深度集成。</summary>
-    public bool Enabled { get; set; }
-
-    /// <summary>NetEaseCloudMusicApi（或自建/第三方托管）的基地址。</summary>
-    public string ApiBaseUrl { get; set; } = "http://127.0.0.1:3000";
-
-    /// <summary>网易云音乐 Cookie（含 MUSIC_U）。</summary>
-    public string Cookie { get; set; } = string.Empty;
-
-    /// <summary>用户在网易云里的 UID。</summary>
-    public string UserId { get; set; } = string.Empty;
-
-    /// <summary>点「喜欢」时顺便加到的歌单 ID（可选）。</summary>
-    public string LikePlaylistId { get; set; } = string.Empty;
-
-    /// <summary>优先从网易云接口取歌词。</summary>
-    public bool PreferLyrics { get; set; } = true;
-}
-
 [JsonSourceGenerationOptions(
     WriteIndented = true,
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     DefaultIgnoreCondition = JsonIgnoreCondition.Never,
     UseStringEnumConverter = true)]
 [JsonSerializable(typeof(AppSettings))]
-[JsonSerializable(typeof(NeteaseSettings))]
 [JsonSerializable(typeof(AgentSettings))]
 internal partial class SettingsJsonContext : JsonSerializerContext
 {
