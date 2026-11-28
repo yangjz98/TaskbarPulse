@@ -61,7 +61,12 @@ public sealed class SettingsWindow : Window
         _draft = store.Current.Clone();
 
         // 主题：跟随系统就用系统的「默认应用模式」；用户关掉跟随就退回深色（旧外观）。
-        _dark = !_draft.FollowSystemTheme || ThemeHelper.AppIsDark;
+        _dark = _draft.Agents.Theme switch
+        {
+            NotificationTheme.Dark => true,
+            NotificationTheme.Light => false,
+            _ => ThemeHelper.AppIsDark,
+        };
         ApplyTheme(_dark);
         // 标题栏也要跟着一起变，否则深色窗口顶一条白条。
         SourceInitialized += (_, _) =>
@@ -326,14 +331,33 @@ public sealed class SettingsWindow : Window
         // 面板底色会比任务栏暗一级，接缝一眼就能看见；现在面板只平铺任务栏本色，
         // 视觉上等于透明，任何颜色的任务栏都能自动适应。
 
-        // 主题：默认跟随系统。Windows 有两个独立开关（「Windows 模式」管任务栏和菜单，
-        // 「默认应用模式」管应用窗口），我们各取各的 —— 面板跟任务栏、卡片跟应用。
-        // 关掉这个开关就固定深色，适合系统是浅色但自己想用深色面板的人。
+        // 主题：两件事分开管 ——
+        // ① 「跟随系统主题」只影响**面板文字**（面板底色永远采任务栏，采到浅色就用深字）；
+        // ② 「界面样式」管设置窗口、通知卡、助手卡片、右键菜单这些浮层。
+        // 之所以拆开：有人喜欢浅色系统配深色卡片（照片壁纸上更清楚），
+        // 也有人就想全部跟系统一致。
         list.Children.Add(Toggle(
-            "跟随系统主题",
-            "系统切到浅色时面板、通知卡和设置窗口一起变浅；关掉则固定深色",
+            "面板跟随系统主题",
+            "系统切到浅色时面板文字自动变深；关掉则固定用浅色文字",
             _draft.FollowSystemTheme,
             v => _draft.FollowSystemTheme = v));
+        list.Children.Add(Separator());
+
+        list.Children.Add(ComboRow("界面样式",
+            "设置窗口、通知卡、助手卡片和右键菜单的配色。面板底色不受影响，永远跟任务栏一致。",
+            ["深色", "浅色", "跟随系统"],
+            _draft.Agents.Theme switch
+            {
+                NotificationTheme.Dark => 0,
+                NotificationTheme.Light => 1,
+                _ => 2,
+            },
+            i => _draft.Agents.Theme = i switch
+            {
+                0 => NotificationTheme.Dark,
+                1 => NotificationTheme.Light,
+                _ => NotificationTheme.System,
+            }));
 
         stack.Children.Add(Card(list));
         return stack;
@@ -439,6 +463,12 @@ public sealed class SettingsWindow : Window
                 _draft.Agents.PopupMonitor = MonitorChoice.Specific;
                 _draft.Agents.PopupMonitorIndex = i;
             }));
+        list.Children.Add(Separator());
+        list.Children.Add(Toggle(
+            "免打扰",
+            "开了之后照样记角标，但不弹提示条 —— 开会、录屏、全屏游戏时用",
+            _draft.Agents.DoNotDisturb,
+            v => _draft.Agents.DoNotDisturb = v));
         stack.Children.Add(Card(list));
 
         stack.Children.Add(BuildAgentVisibilityCard(monitors.Count));

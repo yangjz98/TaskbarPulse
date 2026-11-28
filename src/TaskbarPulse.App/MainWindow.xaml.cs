@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Windows;
@@ -595,7 +595,12 @@ public class MainWindow : Window
             _unseenAgentEvents++;
             UpdateAgentBadge();
 
-            if (cfg.ShowPopup)
+            // 免打扰：事件照样记进角标，只是不把卡片糊到用户眼前。
+            if (_settings.Agents.DoNotDisturb)
+            {
+                Log.Debug($"免打扰：只记角标，不弹提示条（{evt.Title}）");
+            }
+            else if (cfg.ShowPopup)
             {
                 ShowAgentPopup(evt);
             }
@@ -869,14 +874,16 @@ public class MainWindow : Window
     /// <summary>
     /// 浮层（通知卡 / 助手卡片 / 右键菜单）该用深色还是浅色。
     ///
-    /// 以前这三处都写 `_palette != PanelPalette.Light`，等于跟着面板底色走；
-    /// 但面板底色是从任务栏采样来的、还会被设置里的「跟随系统主题」影响，
-    /// 于是出现「系统是浅色、面板是浅色、通知卡却是深色」的割裂。
-    /// 卡片/菜单属于应用界面，应当跟系统的「默认应用模式」一致。
+    /// 由设置里的「通知卡样式」决定：固定深色（默认）/ 固定浅色 / 跟随系统。
+    /// 默认不走"跟随系统"是因为浅色主题下的白卡片压在照片壁纸上很刺眼，
+    /// 而深色卡在任何底色上都读得清 —— 想要 Win11 那种浅色通知就切成浅色。
     /// </summary>
-    private bool SurfacesDark => _settings.FollowSystemTheme
-        ? ThemeHelper.AppIsDark
-        : !_palette.IsLight;
+    private bool SurfacesDark => _settings.Agents.Theme switch
+    {
+        NotificationTheme.Dark => true,
+        NotificationTheme.Light => false,
+        _ => _settings.FollowSystemTheme ? ThemeHelper.AppIsDark : !_palette.IsLight,
+    };
 
     /// <summary>按亮度判断这个颜色算浅色还是深色（阈值取中段，避免灰底来回跳）。</summary>
     private static bool IsLightColor(System.Windows.Media.Color color)

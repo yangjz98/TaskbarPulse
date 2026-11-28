@@ -30,6 +30,9 @@
   （深色 / 浅色 / 强调色 / 跟随壁纸）它都自动跟着变。
 - **跟随系统深浅色** —— 系统切主题时面板底色、文字、图标、通知卡、设置窗一起变，
   运行中切换也立刻生效（不需要重启）。
+- **界面样式可选** —— 设置里可以把浮层（设置窗口 / 通知卡 / 助手卡片 / 右键菜单）
+  固定为**深色**或**浅色**，也可以跟随系统。面板底色不受影响，永远跟任务栏一致。
+- **免打扰** —— 开了之后完成事件照样记角标，但不弹提示条，开会 / 录屏 / 全屏游戏时用。
 - **让位给开始按钮** —— 会枚举任务栏子窗口量出内容区（开始按钮 / 应用图标）的左边界，
   面板长度自动卡在这条线之内；空间实在不够时宁可把面板压窄，也绝不压住开始按钮。
   图标再多、面板再宽都不会互相遮挡。
@@ -174,6 +177,8 @@ plugin_manager action=install_bundle target=<仓库路径>\integrations\dsh-plug
     "popupMonitor": "Primary", // 气泡显示在哪块屏（与面板相互独立）
     "sources": ["dsh", "chatgpt", "doubao"],
     "agentVisibility": { },    // 键是助手 id；不写 = 装了才显示，true/false = 强制
+    "doNotDisturb": false,     // 免打扰：只记角标，不弹提示条
+    "theme": "System",         // 界面样式：Dark / Light / System（只影响浮层，不影响面板）
     "clickAction": "ActivateWindow"   // ActivateWindow / OpenLink / Dismiss
   },
   "recentEvents": 20,          // ◉ 里保留多少条最近记录

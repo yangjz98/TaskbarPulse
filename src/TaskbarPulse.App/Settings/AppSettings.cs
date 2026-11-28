@@ -1,4 +1,4 @@
-﻿using System.Collections.ObjectModel;
+using System.Collections.ObjectModel;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -178,6 +178,34 @@ public sealed class AgentSettings
 
     /// <summary>点击通知时的默认动作。</summary>
     public AgentClickAction ClickAction { get; set; } = AgentClickAction.ActivateWindow;
+
+    /// <summary>
+    /// 免打扰：来了完成事件只记角标，不弹提示条。
+    ///
+    /// 开会、录屏、打游戏时用得上 —— 通知本身不丢，角标数字照样累加，
+    /// 只是不把卡片糊到你正在看的画面上。
+    /// </summary>
+    public bool DoNotDisturb { get; set; }
+
+    /// <summary>
+    /// 界面样式（设置窗口、通知卡、助手卡片、右键菜单）。
+    ///
+    /// 面板本身不在这里控制 —— 它的底色是从任务栏采样的，永远跟任务栏一致。
+    /// </summary>
+    public NotificationTheme Theme { get; set; } = NotificationTheme.System;
+}
+
+/// <summary>浮层（通知卡 / 助手卡片 / 菜单）的外观。</summary>
+public enum NotificationTheme
+{
+    /// <summary>跟着 Windows 的「默认应用模式」走。</summary>
+    System = 0,
+
+    /// <summary>始终深色（默认）。</summary>
+    Dark = 1,
+
+    /// <summary>始终浅色。</summary>
+    Light = 2,
 }
 
 /// <summary>歌词在面板里的显示位置。</summary>
