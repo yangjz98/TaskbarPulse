@@ -1,6 +1,8 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
+using System.Windows.Navigation;
 using System.Windows.Shapes;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
@@ -572,6 +574,51 @@ public sealed class SettingsWindow : Window
             Foreground = new SolidColorBrush(SubTextColor),
             Margin = new Thickness(0, 12, 0, 0),
         });
+
+        // 作者信息：邮箱做成可点的链接，点了直接调起默认邮件程序。
+        // 用 Hyperlink 而不是纯文本，是因为反馈问题时大多数人第一反应是复制，
+        // 能直接点会少一步。
+        var author = new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 10, 0, 0),
+            FontSize = 12,
+        };
+        author.Inlines.Add(new Run { Text = "作者 ", Foreground = new SolidColorBrush(SubTextColor) });
+        author.Inlines.Add(new Run { Text = "yangjz98", Foreground = new SolidColorBrush(TextColor) });
+        author.Inlines.Add(new Run { Text = "　·　", Foreground = new SolidColorBrush(SubTextColor) });
+
+        var mail = new Hyperlink(new Run("yangjz98@163.com"));
+        mail.NavigateUri = new Uri("mailto:yangjz98@163.com?subject=TaskbarPulse%20%E5%8F%8D%E9%A6%88");
+        mail.Foreground = new SolidColorBrush(AccentColor);
+        mail.ToolTip = "点击发邮件";
+        mail.RequestNavigate += (_, e) =>
+        {
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(e.Uri.AbsoluteUri)
+                {
+                    UseShellExecute = true,
+                });
+                e.Handled = true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"打开邮件客户端失败：{ex.Message}");
+            }
+        };
+        author.Inlines.Add(mail);
+        about.Children.Add(author);
+
+        about.Children.Add(new TextBlock
+        {
+            Text = "遇到问题请附上数据目录里的 logs\\app-*.log，一般能直接看出原因。",
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = new SolidColorBrush(SubTextColor),
+            FontSize = 11.5,
+            Margin = new Thickness(0, 6, 0, 0),
+        });
+
         stack.Children.Add(Card(about));
         return stack;
     }
