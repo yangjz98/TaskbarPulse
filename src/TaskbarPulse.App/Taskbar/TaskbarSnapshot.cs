@@ -1,0 +1,105 @@
+using System.Runtime.InteropServices;
+
+namespace TaskbarPulse;
+
+/// <summary>任务栏所在屏幕边缘。</summary>
+public enum TaskbarEdge
+{
+    Unknown = 0,
+    Left = 1,
+    Top = 2,
+    Right = 3,
+    Bottom = 4,
+}
+
+/// <summary>一次任务栏探测的结果：任务栏窗口、屏幕、停靠边、任务栏矩形与工作区。</summary>
+public sealed record TaskbarSnapshot(
+    nint TaskbarHandle,
+    nint MonitorHandle,
+    TaskbarEdge Edge,
+    NativeMethods.RECT TaskbarRect,
+    NativeMethods.RECT MonitorRect,
+    NativeMethods.RECT WorkArea,
+    string MonitorDevice)
+{
+    public static TaskbarSnapshot Empty { get; } = new(
+        nint.Zero, nint.Zero, TaskbarEdge.Unknown,
+        default, default, default, string.Empty);
+
+    public bool IsValid => TaskbarHandle != nint.Zero && Edge != TaskbarEdge.Unknown;
+
+    /// <summary>任务栏厚度（横向任务栏为高度，纵向任务栏为宽度）。</summary>
+    public int Thickness => Edge switch
+    {
+        TaskbarEdge.Top or TaskbarEdge.Bottom => TaskbarRect.Height,
+        TaskbarEdge.Left or TaskbarEdge.Right => TaskbarRect.Width,
+        _ => 0,
+    };
+
+    /// <summary>竖向任务栏（左侧或右侧）时，面板是纵向堆叠的。</summary>
+    public bool IsVertical => Edge is TaskbarEdge.Left or TaskbarEdge.Right;
+
+    /// <summary>
+    /// 面板停靠所需的屏幕矩形：覆盖在任务栏上、紧贴任务栏的起端，
+    /// 也就是用户想要的"原来天气挂件的位置"。
+    ///
+    /// 为什么是覆盖在任务栏上而不是贴在任务栏内侧：
+    /// ① 天气挂件本身就是任务栏的一部分，面板复刻的是它的位置；
+    /// ② 浮层如果放在任务栏内侧，会压住桌面窗口标题栏（实测遮住 DSH 顶栏）；
+    /// ③ 任务栏本来就压在桌面最上层，盖在它上面不会挡住用户操作桌面。
+    ///
+    /// 横向任务栏（上/下）：面板从任务栏左端起，沿水平方向伸展；
+    /// 竖向任务栏（左/右）：面板从任务栏上端起，沿垂直方向伸展。
+    /// 注意这里给的是竖向任务栏的"目标屏幕矩形"，窗口内部仍然是横向排版，
+    /// 由 MainWindow 用 LayoutTransform 旋转 —— 这样按钮和文字不会歪。
+    /// </summary>
+    public NativeMethods.RECT ToPanelDockRect(int panelLength, int panelThickness)
+    {
+        var thickness = panelThickness > 0 ? panelThickness : Thickness;
+        return Edge switch
+        {
+            TaskbarEdge.Top => new NativeMethods.RECT
+            {
+                Left = TaskbarRect.Left,
+                Top = TaskbarRect.Top,
+                Right = TaskbarRect.Left + panelLength,
+                Bottom = TaskbarRect.Top + thickness,
+            },
+            TaskbarEdge.Bottom => new NativeMethods.RECT
+            {
+                Left = TaskbarRect.Left,
+                Top = TaskbarRect.Bottom - thickness,
+                Right = TaskbarRect.Left + panelLength,
+                Bottom = TaskbarRect.Bottom,
+            },
+            TaskbarEdge.Left => new NativeMethods.RECT
+            {
+                Left = TaskbarRect.Left,
+                Top = TaskbarRect.Top,
+                Right = TaskbarRect.Left + thickness,
+                Bottom = TaskbarRect.Top + panelLength,
+            },
+            TaskbarEdge.Right => new NativeMethods.RECT
+            {
+                Left = TaskbarRect.Right - thickness,
+                Top = TaskbarRect.Top,
+                Right = TaskbarRect.Right,
+                Bottom = TaskbarRect.Top + panelLength,
+            },
+            _ => new NativeMethods.RECT
+            {
+                Left = TaskbarRect.Left,
+                Top = TaskbarRect.Top,
+                Right = TaskbarRect.Left + panelLength,
+                Bottom = TaskbarRect.Top + thickness,
+            },
+        };
+    }
+
+    /// <summary>取 RECT 的稳定哈希，用于判断几何是否变化。</summary>
+    public long GeometryKey()
+    {
+        var rect = TaskbarRect;
+        return ((long)rect.Left << 48) ^ ((long)rect.Top << 32) ^ ((long)rect.Right << 16) ^ (long)rect.Bottom ^ ((long)Edge << 56);
+    }
+}

@@ -1,0 +1,14 @@
+# 编译产物
+[Bb]in/
+[Oo]bj/
+dist/
+*.user
+*.suo
+.vs/
+
+# 运行产物
+*.log
+screenshots/*.tmp.png
+
+# 工具
+.idea/

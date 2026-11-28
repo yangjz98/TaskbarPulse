@@ -1,0 +1,6 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/TaskbarPulse.App/TaskbarPulse.App.csproj" />
+    <Project Path="src/TaskbarPulse.Tests/TaskbarPulse.Tests.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,8 @@
+<Application x:Class="TaskbarPulse.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             ShutdownMode="OnExplicitShutdown">
+    <Application.Resources>
+        <!-- 全局控件样式在 Styles.xaml 中定义 -->
+    </Application.Resources>
+</Application>

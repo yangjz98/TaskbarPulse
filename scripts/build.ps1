@@ -1,0 +1,64 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    编译并打包 TaskbarPulse。
+
+.DESCRIPTION
+    默认做 self-contained 单文件发布（用户机器不需要装 .NET 运行时），
+    产物在 dist\TaskbarPulse-<版本>-win-x64\ 下，并顺带压成 zip。
+
+.PARAMETER Version
+    版本号，默认取 Directory.Build.props 里的 Version。
+.PARAMETER NoZip
+    只发布目录，不压 zip。
+#>
+[CmdletBinding()]
+param(
+    [string]$Version = '',
+    [switch]$NoZip
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$appProject = Join-Path $root 'src\TaskbarPulse.App\TaskbarPulse.App.csproj'
+$distRoot = Join-Path $root 'dist'
+
+if (-not $Version) {
+    $props = Get-Content (Join-Path $root 'Directory.Build.props') -Raw
+    if ($props -match '<Version>([^<]+)</Version>') { $Version = $Matches[1] } else { $Version = '0.1.0' }
+}
+
+$outDir = Join-Path $distRoot "TaskbarPulse-$Version-win-x64"
+Write-Host "==> 清理 $outDir" -ForegroundColor Cyan
+if (Test-Path $outDir) { Remove-Item $outDir -Recurse -Force }
+New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+Write-Host "==> 测试" -ForegroundColor Cyan
+& dotnet test (Join-Path $root 'src\TaskbarPulse.Tests\TaskbarPulse.Tests.csproj') -c Release --nologo
+if ($LASTEXITCODE -ne 0) { throw "单元测试未通过，停止打包" }
+
+Write-Host "==> 发布 $Version" -ForegroundColor Cyan
+& dotnet publish $appProject `
+    -c Release `
+    -r win-x64 `
+    --self-contained true `
+    -p:PublishSingleFile=true `
+    -p:IncludeNativeLibrariesForSelfExtract=true `
+    -p:EnableCompressionInSingleFile=true `
+    -p:Version=$Version `
+    -p:DebugType=none `
+    -o $outDir `
+    --nologo
+if ($LASTEXITCODE -ne 0) { throw "发布失败" }
+
+Copy-Item (Join-Path $root 'README.md') $outDir -Force
+Copy-Item (Join-Path $root 'LICENSE') $outDir -Force -ErrorAction SilentlyContinue
+
+if (-not $NoZip) {
+    $zip = Join-Path $distRoot "TaskbarPulse-$Version-win-x64.zip"
+    Write-Host "==> 压缩 $zip" -ForegroundColor Cyan
+    if (Test-Path $zip) { Remove-Item $zip -Force }
+    Compress-Archive -Path (Join-Path $outDir '*') -DestinationPath $zip
+}
+
+Write-Host "完成：$outDir" -ForegroundColor Green
