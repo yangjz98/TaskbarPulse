@@ -47,6 +47,19 @@ public partial class App : Application
             return;
         }
 
+        // 单独打开收款码窗口：方便做桌面快捷方式 / 从 README 直接调起，
+        // 也让我能单独验证这个窗口而不必先点进设置里的关于卡片。
+        if (e.Args.Any(a => a.Equals("--sponsor", StringComparison.OrdinalIgnoreCase)))
+        {
+            Log.Initialize();
+            System.Windows.Media.RenderOptions.ProcessRenderMode =
+                System.Windows.Interop.RenderMode.SoftwareOnly;
+            var sponsorWindow = new Widgets.SponsorWindow(ThemeHelper.AppIsDark);
+            sponsorWindow.Show();
+            sponsorWindow.Closed += (_, _) => Shutdown(0);
+            return;
+        }
+
         Log.Initialize();
 
         // ── 单实例检查 ───────────────────────────────────────────────
