@@ -610,6 +610,32 @@ public sealed class SettingsWindow : Window
         author.Inlines.Add(mail);
         about.Children.Add(author);
 
+        // 「请我喝杯咖啡」：本地弹收款码，不跳浏览器（理由见 SponsorWindow 注释）。
+        var sponsor = new Button
+        {
+            Content = "☕ 请我喝杯咖啡",
+            Height = 30,
+            MinWidth = 130,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Margin = new Thickness(0, 12, 0, 0),
+            Background = new SolidColorBrush(_dark ? Color.FromRgb(0x32, 0x32, 0x32) : Color.FromRgb(0xF0, 0xF0, 0xF0)),
+            Foreground = new SolidColorBrush(TextColor),
+            BorderThickness = new Thickness(0),
+            Cursor = System.Windows.Input.Cursors.Hand,
+        };
+        sponsor.Click += (_, _) =>
+        {
+            try
+            {
+                new Widgets.SponsorWindow(_dark, this).ShowDialog();
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"打开收款码失败：{ex.Message}");
+            }
+        };
+        about.Children.Add(sponsor);
+
         about.Children.Add(new TextBlock
         {
             Text = "遇到问题请附上数据目录里的 logs\\app-*.log，一般能直接看出原因。",

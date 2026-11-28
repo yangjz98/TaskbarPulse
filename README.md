@@ -94,6 +94,14 @@ yangjz98 · [yangjz98@163.com](mailto:yangjz98@163.com)
 
 遇到问题时附上数据目录里的 `logs\app-*.log`，一般能直接看出原因。
 
+## 请我喝杯咖啡
+
+这个项目没有任何广告、内购和遥测，纯业余时间维护。如果它每天帮你省下几次切窗口，可以请我喝一杯 —— 金额随意，心意到位就行。
+
+<img src="docs/sponsor/wechat-pay.jpg" alt="微信收款码" width="260">
+
+程序里也能扫码：**设置 → 启动与其它 → 关于**，点「☕ 请我喝杯咖啡」。
+
 ## 许可
 
 MIT。歌词匹配用了 [Lyricify.Lyrics](https://github.com/WXRIW/Lyricify-Lyrics-Helper)（Apache-2.0）。

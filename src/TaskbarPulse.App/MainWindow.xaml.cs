@@ -35,6 +35,12 @@ public class MainWindow : Window
     private readonly Rectangle _progressFill;
     private readonly Rectangle _progressTrack;
     private readonly Grid _progressBar;
+
+    /// <summary>进度条上的拖拽把手：一个 8px 的小圆点，指示当前位置，也方便按住拖。</summary>
+    private readonly Ellipse _progressThumb;
+
+    /// <summary>进度条左端要空出来的距离 = 内容留白 + 封面宽度 + 封面右侧间距。</summary>
+    private double _progressInset = 4;
     private readonly StackPanel _transport;
     private readonly Button _playButton;
     private readonly Button _prevButton;
@@ -64,6 +70,18 @@ public class MainWindow : Window
     private string? _lyricTrackKey;
     private string? _lastLyricText;
     private int _pausedLyricIndex = -1;
+
+    // ---- 本地播放时钟 ----------------------------------------------------
+    // 有些播放器（网易云最典型）通过 SMTC 给的 position / duration 一直是 0，
+    // 只有 status 是 Playing。直接信它会有两个后果：
+    //   1. 进度条算不出比例，整条被藏起来 —— 用户看到的就是"进度条不见了"；
+    //   2. 歌词永远取到第一行，或者随着 0 点反复重置而乱跳。
+    // 所以这里自己走一条时间线：拿到可信位置就校准，拿不到就按墙上时间往前推。
+    private DateTimeOffset _clockStamp = DateTimeOffset.Now;
+    private TimeSpan _clockPosition;
+    private TimeSpan _clockDuration;
+    private string _clockKey = string.Empty;
+    private bool _clockRunning;
     private string? _lyricFlyoutText;
     private FlyoutWindow? _lyricFlyout;
     private DispatcherTimer? _ticker;
@@ -207,7 +225,9 @@ public class MainWindow : Window
             Height = 12,
             VerticalAlignment = VerticalAlignment.Bottom,
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            Margin = new Thickness(4, 0, 3, 0),
+            // 底部留 3px：把手是 8px 的圆点、要比 2px 的线上下都鼓出来一点，
+            // 贴着面板下沿会被窗口裁掉下半边（那样看起来像"点飘在线上方"）。
+            Margin = new Thickness(4, 0, 3, 3),
             Background = Brushes.Transparent,
             Cursor = Cursors.Hand,
         };
@@ -215,7 +235,22 @@ public class MainWindow : Window
         var trackHost = new Grid { Height = 2, VerticalAlignment = VerticalAlignment.Bottom };
         trackHost.Children.Add(_progressTrack);
         trackHost.Children.Add(_progressFill);
+
+        // 把手：8px 圆点，圆心压在细线上 —— 位置=当前进度。
+        // 它比 2px 的线粗得多，一是能一眼看出"放到哪了"，二是拿它当抓取目标更稳。
+        // 垂直方向用 Bottom 对齐并把下边距设成 -3，圆点中心正好落在 2px 轨道的中线上。
+        _progressThumb = new Ellipse
+        {
+            Width = 8,
+            Height = 8,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, -3),
+            IsHitTestVisible = false,
+        };
+
         _progressBar.Children.Add(trackHost);
+        _progressBar.Children.Add(_progressThumb);
         _progressBar.Visibility = Visibility.Collapsed;
 
         _progressBar.MouseLeftButtonDown += OnProgressMouseDown;
@@ -952,6 +987,9 @@ public class MainWindow : Window
         _artist.Foreground = new SolidColorBrush(_palette.MutedText);
         _time.Foreground = new SolidColorBrush(_palette.MutedText);
         _progressFill.Fill = new SolidColorBrush(_palette.Accent);
+        _progressThumb.Fill = new SolidColorBrush(_palette.Accent);
+        _progressThumb.Stroke = new SolidColorBrush(_palette.IsLight ? Colors.White : Color.FromRgb(0x14, 0x18, 0x20));
+        _progressThumb.StrokeThickness = 1;
         _progressTrack.Fill = new SolidColorBrush(WithAlpha(_palette.MutedText, 0x22));
 
         // 播放键/上一首/下一首的图标是 TextBlock，颜色在创建时就定死了，
@@ -967,7 +1005,7 @@ public class MainWindow : Window
         _transport.Visibility = settings.ShowControls ? Visibility.Visible : Visibility.Collapsed;
         // 可见性交给 TickerOnTick 按「有没有播放进度」决定，这里不直接设 Visible，
         // 否则会跟 ticker 里的折叠逻辑打架，出现一条没有播放也在的灰线。
-        _progressBar.Visibility = settings.ShowProgress && _snapshot.Duration > TimeSpan.Zero
+        _progressBar.Visibility = settings.ShowProgress && EffectiveDuration() > TimeSpan.Zero
             ? Visibility.Visible
             : Visibility.Collapsed;
         _time.Visibility = settings.ShowTime && settings.ShowProgress ? Visibility.Visible : Visibility.Collapsed;
@@ -989,6 +1027,11 @@ public class MainWindow : Window
         // 也和 Win11 任务栏上应用图标那种柔和轮廓更搭。
         _coverBorder.CornerRadius = new CornerRadius(coverSize / 2);
         ClipCoverToCircle(coverSize / 2);
+
+        // 进度条要从封面右边缘开始，而不是横贯整个面板：
+        // 横穿封面下方会让封面像是"浮在一条线上"，视觉上很乱。
+        _progressInset = _content.Padding.Left + coverSize + coverGap;
+        UpdateProgressInsets();
 
         // 两行文字（标题 + 歌手/歌词）合计要能塞进 inner 高度。
         var lineBudget = inner - 2;
@@ -1097,7 +1140,8 @@ public class MainWindow : Window
     /// </summary>
     private void OnProgressMouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (_snapshot.Duration <= TimeSpan.Zero)
+        var duration = EffectiveDuration();
+        if (duration <= TimeSpan.Zero)
         {
             return;
         }
@@ -1111,8 +1155,8 @@ public class MainWindow : Window
 
         _seeking = true;
         _seekRatio = RatioFromPoint(e.GetPosition(_progressBar).X);
-        _progressFill.Width = Math.Max(0, _progressBar.ActualWidth * _seekRatio);
-        _time.Text = $"{FormatTime(TimeSpan.FromTicks((long)(_snapshot.Duration.Ticks * _seekRatio)))}/{FormatTime(_snapshot.Duration)}";
+        SetProgressVisual(_seekRatio);
+        _time.Text = $"{FormatTime(TimeSpan.FromTicks((long)(duration.Ticks * _seekRatio)))}/{FormatTime(duration)}";
         e.Handled = true;
     }
 
@@ -1124,8 +1168,9 @@ public class MainWindow : Window
         }
 
         _seekRatio = RatioFromPoint(e.GetPosition(_progressBar).X);
-        _progressFill.Width = Math.Max(0, _progressBar.ActualWidth * _seekRatio);
-        _time.Text = $"{FormatTime(TimeSpan.FromTicks((long)(_snapshot.Duration.Ticks * _seekRatio)))}/{FormatTime(_snapshot.Duration)}";
+        SetProgressVisual(_seekRatio);
+        var duration = EffectiveDuration();
+        _time.Text = $"{FormatTime(TimeSpan.FromTicks((long)(duration.Ticks * _seekRatio)))}/{FormatTime(duration)}";
         e.Handled = true;
     }
 
@@ -1140,7 +1185,18 @@ public class MainWindow : Window
         _progressBar.ReleaseMouseCapture();
         e.Handled = true;
 
-        var target = TimeSpan.FromTicks((long)(_snapshot.Duration.Ticks * _seekRatio));
+        var duration = EffectiveDuration();
+        var target = TimeSpan.FromTicks((long)(duration.Ticks * _seekRatio));
+
+        // 拖完立刻把本地时钟挪到目标位置，否则下一拍会从旧位置继续算，
+        // 把手会先弹回去再跳过来。
+        _clockPosition = target;
+        _clockStamp = DateTimeOffset.Now;
+        if (_clockDuration <= TimeSpan.Zero)
+        {
+            _clockDuration = duration;
+        }
+
         Log.Info($"拖动进度条 → {FormatTime(target)}");
         _ = ExecuteAsync(() => _media.SeekAsync(target));
     }
@@ -1226,6 +1282,8 @@ public class MainWindow : Window
             RequestLyrics();
         }
 
+        // 先对齐本地时钟，再刷新界面 —— 进度条和歌词都读这条时间线。
+        SyncClock();
         ApplySnapshotToUi();
         ApplyCompactMode(ShouldCompact());
         SetVisible(ShouldShow());
@@ -1272,6 +1330,118 @@ public class MainWindow : Window
     }
 
     /// <summary>定位当前该显示的那一行歌词。</summary>
+    /// <summary>
+    /// 把本地时钟对齐到 SMTC 的快照。
+    ///
+    /// 只在「位置可信」时校准：换了歌、拿到非零时长、或者拿到一个没有往回跳的位置。
+    /// 网易云那种一直报 0 的播放器，就靠墙上时间自己往前走 —— 宁可略有漂移，
+    /// 也好过每 200ms 被重置回 0:00（那就是歌词乱跳、进度条干脆消失的原因）。
+    /// </summary>
+    private void SyncClock()
+    {
+        var now = DateTimeOffset.Now;
+        var snapshot = _snapshot;
+
+        if (!string.Equals(snapshot.TrackKey, _clockKey, StringComparison.Ordinal))
+        {
+            _clockKey = snapshot.TrackKey;
+            _clockPosition = TimeSpan.Zero;
+            _clockDuration = TimeSpan.Zero;
+            _clockStamp = now;
+            _clockRunning = snapshot.IsPlaying;
+            return;
+        }
+
+        if (snapshot.Duration > TimeSpan.Zero)
+        {
+            _clockDuration = snapshot.Duration;
+        }
+
+        var position = snapshot.Position;
+        var trustworthy = position > TimeSpan.Zero
+                          || (!snapshot.IsPlaying && snapshot.Duration > TimeSpan.Zero);
+
+        if (trustworthy)
+        {
+            // 允许一点点回退（播放器 seek），但别被 0 点反复拽回去。
+            var estimated = EffectivePosition(now);
+            if (position >= estimated - TimeSpan.FromSeconds(3) || Math.Abs((position - estimated).TotalSeconds) < 3)
+            {
+                _clockPosition = position;
+                _clockStamp = now;
+            }
+        }
+        else if (snapshot.IsPlaying && !_clockRunning)
+        {
+            // 从暂停恢复播放：从当前位置继续走，不要从 0 重来。
+            _clockStamp = now;
+        }
+
+        _clockRunning = snapshot.IsPlaying;
+    }
+
+    private TimeSpan EffectivePosition(DateTimeOffset now)
+    {
+        var position = _clockPosition;
+        if (_clockRunning)
+        {
+            var elapsed = now - _clockStamp;
+            if (elapsed > TimeSpan.Zero && elapsed < TimeSpan.FromHours(3))
+            {
+                position += elapsed;
+            }
+        }
+
+        var duration = EffectiveDuration();
+        if (duration > TimeSpan.Zero && position > duration)
+        {
+            position = duration;
+        }
+
+        return position < TimeSpan.Zero ? TimeSpan.Zero : position;
+    }
+
+    /// <summary>
+    /// 时长：优先用播放器给的；它不给（网易云常见）就拿歌词最后一行往后推 12 秒兜底。
+    /// 有个近似时长，进度条才画得出来。
+    /// </summary>
+    private TimeSpan EffectiveDuration()
+    {
+        if (_clockDuration > TimeSpan.Zero)
+        {
+            return _clockDuration;
+        }
+
+        var lines = _currentLyrics?.Lines;
+        if (lines is { Count: > 0 })
+        {
+            return lines[^1].Timestamp + TimeSpan.FromSeconds(12);
+        }
+
+        return TimeSpan.Zero;
+    }
+
+    /// <summary>
+    /// 进度条的左右边距：左端让出封面，右端让出一点边。
+    /// 封面尺寸会随面板厚度变，所以这里不能写死。
+    /// </summary>
+    private void UpdateProgressInsets()
+    {
+        _progressBar.Margin = new Thickness(_progressInset, 0, 3, 3);
+    }
+
+    /// <summary>把进度条画到某个比例：填充宽度 + 把手位置，两者一起动。</summary>
+    private void SetProgressVisual(double ratio)    {
+        ratio = double.IsFinite(ratio) ? Math.Clamp(ratio, 0, 1) : 0;
+        var width = _progressBar.ActualWidth > 0 ? _progressBar.ActualWidth : Math.Max(40, Width - 16);
+        _progressFill.Width = Math.Max(0, width * ratio);
+
+        // 把手中心对齐填充末端，两端各留半个圆的位置，免得被面板边缘切掉。
+        // -3 是把圆点往下压到轨道中线上（圆点 8px、轨道 2px，两者中心差 3px）。
+        var travel = Math.Max(0, width - _progressThumb.Width);
+        _progressThumb.Margin = new Thickness(travel * ratio, 0, 0, -3);
+    }
+
     private string CurrentLyricText()
     {
         if (_settings.LyricSource == LyricSource.Off || _currentLyrics is null || _currentLyrics.IsEmpty)
@@ -1283,7 +1453,8 @@ public class MainWindow : Window
         // 这时若直接用 position 取词，歌词永远停在第一行之前 —— 所以暂停时锚到当前行的起点，
         // 让面板照样显示「此刻这首歌该唱到哪一句」。
         // 第一行之前（开场前的空档）也别让面板空着：直接给第一行。
-        var position = _snapshot.ExtrapolatedPosition(DateTimeOffset.Now)
+        // position 走本地时钟：播放器不给位置时它也一直往前走，歌词才会一行行走。
+        var position = EffectivePosition(DateTimeOffset.Now)
                        + TimeSpan.FromMilliseconds(_settings.LyricOffsetMilliseconds);
         if (!_snapshot.IsPlaying)
         {
@@ -1317,7 +1488,9 @@ public class MainWindow : Window
             return;
         }
 
-        Log.Debug($"歌词行：pos={_snapshot.ExtrapolatedPosition(DateTimeOffset.Now)} text='{text}' hasDoc={_currentLyrics is not null} lines={_currentLyrics?.Lines.Count} dur={_snapshot.Duration} playing={_snapshot.IsPlaying}");
+        // 日志里打印的是本地时钟的位置，不是 SMTC 的原始值 ——
+        // 播放器常年报 0 的时候，只有这个数字能看出"歌词到底跟到哪了"。
+        Log.Debug($"歌词行：pos={EffectivePosition(DateTimeOffset.Now)} text='{text}' hasDoc={_currentLyrics is not null} lines={_currentLyrics?.Lines.Count} dur={EffectiveDuration()} playing={_snapshot.IsPlaying}");
 
         if (_settings.LyricPlacement == LyricPlacement.InPanel)
         {
@@ -1425,7 +1598,10 @@ public class MainWindow : Window
         {
             var accent = ResolveAccent(_settings, snapshot);
             _palette = WithAccent(_palette, accent);
-            _progressFill.Fill = new SolidColorBrush(accent);
+            var accentBrush = new SolidColorBrush(accent);
+            _progressFill.Fill = accentBrush;
+            // 把手必须和填充同色，否则进度条是一截红一截蓝，看着像两个控件。
+            _progressThumb.Fill = accentBrush;
         }
 
         ApplySurface();
@@ -1484,15 +1660,18 @@ public class MainWindow : Window
         }
 
         var now = DateTimeOffset.Now;
-        var hasProgress = _snapshot.Duration > TimeSpan.Zero;
+        var duration = EffectiveDuration();
+        var hasProgress = duration > TimeSpan.Zero;
         if (hasProgress && _settings.ShowProgress)
         {
-            var progress = _snapshot.Progress(now);
-            var width = _progressBar.ActualWidth > 0 ? _progressBar.ActualWidth : Math.Max(40, Width - 16);
-            _progressFill.Width = Math.Max(0, width * progress);
+            var position = EffectivePosition(now);
+            var progress = duration > TimeSpan.Zero
+                ? Math.Clamp(position.TotalMilliseconds / duration.TotalMilliseconds, 0, 1)
+                : 0;
+            SetProgressVisual(progress);
             if (_settings.ShowTime)
             {
-                _time.Text = $"{FormatTime(_snapshot.ExtrapolatedPosition(now))}/{FormatTime(_snapshot.Duration)}";
+                _time.Text = $"{FormatTime(position)}/{FormatTime(duration)}";
             }
 
             if (_progressBar.Visibility != Visibility.Visible)
@@ -1502,7 +1681,7 @@ public class MainWindow : Window
         }
         else
         {
-            _progressFill.Width = 0;
+            SetProgressVisual(0);
             _time.Text = string.Empty;
 
             // 没有进度就把整条进度线藏起来：留着空轨道会变成一条横贯面板的灰线。
@@ -1605,6 +1784,8 @@ public class MainWindow : Window
 
         // 紧凑时左边距可以更小：只剩一个图标，多余的留白会让它看起来浮在中间。
         _content.Padding = compact ? new Thickness(6, 2, 6, 2) : new Thickness(7, 2, 6, 2);
+        _progressInset = compact ? 6 : _content.Padding.Left + _coverBorder.Width + _coverBorder.Margin.Right;
+        UpdateProgressInsets();
 
         Log.Info(compact ? "没有播放内容，面板收成仅助手按钮" : "有播放内容，面板展开为完整形态");
         Reposition();
