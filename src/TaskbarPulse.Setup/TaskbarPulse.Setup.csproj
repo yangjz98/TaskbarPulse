@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>TaskbarPulse-Setup</AssemblyName>
+    <RootNamespace>TaskbarPulse.Setup</RootNamespace>
+    <ApplicationIcon>..\TaskbarPulse.App\Assets\app.ico</ApplicationIcon>
+    <Product>TaskbarPulse Setup</Product>
+    <Description>TaskbarPulse 安装程序</Description>
+
+    <!-- 要打包进去的发行包（由 scripts\build.ps1 传进来）。 -->
+    <PayloadZip Condition="'$(PayloadZip)' == ''">$(MSBuildThisFileDirectory)..\..\dist\TaskbarPulse-$(Version)-win-x64.zip</PayloadZip>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="$(PayloadZip)" LogicalName="payload.zip" />
+    <EmbeddedResource Include="..\TaskbarPulse.App\Assets\app.ico" LogicalName="app.ico" />
+  </ItemGroup>
+
+</Project>

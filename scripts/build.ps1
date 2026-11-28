@@ -11,11 +11,14 @@
     版本号，默认取 Directory.Build.props 里的 Version。
 .PARAMETER NoZip
     只发布目录，不压 zip。
+.PARAMETER Installer
+    额外构建安装包 TaskbarPulse-Setup-<版本>.exe（把 zip 内嵌进去的单文件向导）。
 #>
 [CmdletBinding()]
 param(
     [string]$Version = '',
-    [switch]$NoZip
+    [switch]$NoZip,
+    [switch]$Installer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -65,6 +68,37 @@ if (-not $NoZip) {
     Write-Host "==> 压缩 $zip" -ForegroundColor Cyan
     if (Test-Path $zip) { Remove-Item $zip -Force }
     Compress-Archive -Path (Join-Path $outDir '*') -DestinationPath $zip
+}
+
+# 安装包：把上面那个 zip 作为嵌入资源编进一个自包含单文件向导。
+# 单独做成 exe 是为了让用户"双击安装"而不是"解压到某个文件夹再去找 exe"。
+if ($Installer) {
+    if (-not (Test-Path $zip)) { throw "缺少 $zip，无法构建安装包（不要和 -NoZip 一起用）" }
+
+    $setupProject = Join-Path $root 'src\TaskbarPulse.Setup\TaskbarPulse.Setup.csproj'
+    $setupOut = Join-Path $distRoot 'setup'
+    Write-Host "==> 构建安装包" -ForegroundColor Cyan
+    if (Test-Path $setupOut) { Remove-Item $setupOut -Recurse -Force }
+
+    & dotnet publish $setupProject `
+        -c Release `
+        -r win-x64 `
+        --self-contained true `
+        -p:PublishSingleFile=true `
+        -p:IncludeNativeLibrariesForSelfExtract=true `
+        -p:EnableCompressionInSingleFile=true `
+        -p:PayloadZip=$zip `
+        -p:Version=$Version `
+        -p:DebugType=none `
+        -o $setupOut `
+        --nologo
+    if ($LASTEXITCODE -ne 0) { throw "安装包构建失败" }
+
+    $setupExe = Join-Path $distRoot "TaskbarPulse-Setup-$Version.exe"
+    if (Test-Path $setupExe) { Remove-Item $setupExe -Force }
+    Copy-Item (Join-Path $setupOut 'TaskbarPulse-Setup.exe') $setupExe -Force
+    Remove-Item $setupOut -Recurse -Force
+    Write-Host "==> 安装包：$setupExe" -ForegroundColor Cyan
 }
 
 Write-Host "完成：$outDir" -ForegroundColor Green

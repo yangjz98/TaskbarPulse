@@ -37,6 +37,16 @@ public partial class App : Application
         // 方便单独调界面而不受托盘菜单点击的干扰。
         var settingsOnly = e.Args.Any(a => a.Equals("--settings", StringComparison.OrdinalIgnoreCase));
 
+        // 卸载：安装包把 UninstallString 指到这里（任务栏「应用和功能」里点卸载也走它）。
+        // 加 --yes 就不弹确认框，方便脚本 / 批量部署里直接调。
+        if (e.Args.Any(a => a.Equals("--uninstall", StringComparison.OrdinalIgnoreCase)))
+        {
+            Log.Initialize();
+            Uninstaller.Run(silent: e.Args.Any(a => a.Equals("--yes", StringComparison.OrdinalIgnoreCase)));
+            Shutdown(0);
+            return;
+        }
+
         Log.Initialize();
 
         // ── 单实例检查 ───────────────────────────────────────────────

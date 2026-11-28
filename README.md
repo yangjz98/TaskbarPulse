@@ -23,13 +23,18 @@
 
 ## 安装
 
-1. 到 [Releases](https://github.com/yangjz98/TaskbarPulse/releases) 下载最新的 `TaskbarPulse-<版本>-win-x64.zip`。
-2. 解压到固定目录（别放桌面或 U 盘，开机自启会指向这个路径）。
-3. 双击 `TaskbarPulse.exe`。首次运行会在托盘出现蓝色圆环图标。
+1. 到 [Releases](https://github.com/yangjz98/TaskbarPulse/releases) 下载 `TaskbarPulse-Setup-<版本>.exe`。
+2. 双击运行，按向导走：
+   - 可以改安装目录（默认 `%LOCALAPPDATA%\Programs\TaskbarPulse`）；
+   - 可以选要不要桌面快捷方式、开始菜单快捷方式、开机自启。
+3. 向导里有一页会提醒你先**关掉任务栏的小组件**（面板要占的就是那片天气的位置），
+   点「打开任务栏设置」可以直接跳过去。
+4. 装完托盘会出现蓝色圆环图标，任务栏最左端就是播放面板。
 
-不需要安装 .NET 运行时。
+不需要管理员权限，也不需要装 .NET 运行时。卸载：设置 → 应用 → 已安装的应用 → 搜 TaskbarPulse。
 
-> 想用它腾出任务栏位置的话：设置 → 个性化 → 任务栏 → 关掉「小组件」。
+> 喜欢绿色版的话，Releases 里另附 `TaskbarPulse-<版本>-win-x64.zip`，
+> 解压到固定目录直接运行，功能完全一样。
 
 ## 设置里有什么
 
