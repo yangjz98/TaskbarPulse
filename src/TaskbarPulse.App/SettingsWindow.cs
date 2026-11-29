@@ -1,9 +1,11 @@
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Navigation;
 using System.Windows.Shapes;
+using IOPath = System.IO.Path;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using TaskbarPulse.Media;
@@ -475,6 +477,76 @@ public sealed class SettingsWindow : Window
 
         stack.Children.Add(BuildAgentVisibilityCard(monitors.Count));
 
+        // 自助验证：通知要靠"生产者"往收件箱里写事件，装个空程序是不会有通知的。
+        // 给一个按钮当场投一条，链路不通时一眼能看出来（不弹就是收件箱没被读到）。
+        var testRow = new StackPanel { Margin = new Thickness(16, 4, 16, 12) };
+        testRow.Children.Add(new TextBlock
+        {
+            Text = "通知测试",
+            FontSize = 13,
+        });
+        testRow.Children.Add(new TextBlock
+        {
+            Text = "点一下会往收件箱塞一条「测试通知」。如果面板角标没变、也没弹出提示条，说明收件箱读不到。",
+            FontSize = 12,
+            Foreground = new SolidColorBrush(SubTextColor),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 2, 0, 0),
+        });
+        var testButton = new Button
+        {
+            Content = "发送测试通知",
+            Height = 30,
+            MinWidth = 120,
+            Margin = new Thickness(0, 8, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Background = new SolidColorBrush(_dark ? Color.FromRgb(0x32, 0x32, 0x32) : Color.FromRgb(0xF0, 0xF0, 0xF0)),
+            Foreground = new SolidColorBrush(TextColor),
+        };
+        testButton.Click += (_, _) =>
+        {
+            try
+            {
+                var inbox = IOPath.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "TaskbarPulse",
+                    "inbox");
+                Directory.CreateDirectory(inbox);
+                var now = DateTimeOffset.UtcNow;
+                var payload = new
+                {
+                    producer = "taskbarpulse",
+                    events = new[]
+                    {
+                        new
+                        {
+                            source = "taskbarpulse",
+                            sourceLabel = "TaskbarPulse",
+                            title = "测试通知",
+                            summary = "看到这条说明通知链路是通的",
+                            status = "success",
+                            sessionId = string.Empty,
+                            link = string.Empty,
+                            processName = "TaskbarPulse",
+                            workingDirectory = Environment.CurrentDirectory,
+                            timestamp = now.ToString("o"),
+                        },
+                    },
+                };
+                var temp = IOPath.Combine(inbox, $"test-{Guid.NewGuid():N}.json.tmp");
+                File.WriteAllText(temp, System.Text.Json.JsonSerializer.Serialize(payload));
+                File.Move(temp, IOPath.ChangeExtension(temp, ".json"));
+                testButton.Content = "已发送 ✓";
+            }
+            catch (Exception ex)
+            {
+                testButton.Content = "发送失败";
+                FluentDialog.Info("发送测试通知失败", $"{ex.Message}\n\n收件箱：%LOCALAPPDATA%\\TaskbarPulse\\inbox", this);
+            }
+        };
+        testRow.Children.Add(testButton);
+        stack.Children.Add(testRow);
+
         stack.Children.Add(Note(
             $"当前媒体源：{_media.Name}\n" +
             "dsh：仓库里 integrations/dsh-plugin 装上后自动接入。\n" +
@@ -536,6 +608,47 @@ public sealed class SettingsWindow : Window
         list.Children.Add(Separator());
         list.Children.Add(Toggle("双击面板打开播放器", null, _draft.DoubleClickToOpenPlayer, v => _draft.DoubleClickToOpenPlayer = v));
         stack.Children.Add(Card(list));
+
+        // 两处都能触发：一旦通知没弹出来，用户第一反应是翻设置，
+        // 从这里拉一份体检报告发过来，比问"你那边屏幕几块 / 用的什么播放器"快得多。
+        var diag = new StackPanel { Margin = new Thickness(16, 4, 16, 4) };
+        diag.Children.Add(new TextBlock { Text = "遇到问题？", FontSize = 13 });
+        diag.Children.Add(new TextBlock
+        {
+            Text = "生成一份体检报告（系统、显示器、媒体会话、收件箱、配置），然后把它发给作者，基本能直接定位。",
+            FontSize = 12,
+            Foreground = new SolidColorBrush(SubTextColor),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 2, 0, 0),
+        });
+        var diagButton = new Button
+        {
+            Content = "生成诊断报告",
+            Height = 30,
+            MinWidth = 120,
+            Margin = new Thickness(0, 8, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Background = new SolidColorBrush(_dark ? Color.FromRgb(0x32, 0x32, 0x32) : Color.FromRgb(0xF0, 0xF0, 0xF0)),
+            Foreground = new SolidColorBrush(TextColor),
+        };
+        diagButton.Click += (_, _) =>
+        {
+            try
+            {
+                var path = Diagnostics.Run(_store);
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe")
+                {
+                    Arguments = $"/select,\"{path}\"",
+                    UseShellExecute = true,
+                });
+            }
+            catch (Exception ex)
+            {
+                FluentDialog.Info("生成诊断报告失败", ex.Message, this);
+            }
+        };
+        diag.Children.Add(diagButton);
+        stack.Children.Add(diag);
 
         var about = new StackPanel { Margin = new Thickness(16, 16, 16, 18) };
 
@@ -972,12 +1085,18 @@ public sealed class SettingsWindow : Window
 
         var combo = new ComboBox
         {
+            // TextSearch.Enabled=false：默认开启的「按键入字母选中」会让快速操作
+            // 顺带把选中项改掉（比如用户只是点了一下就开始滚轮），显示器选项尤其敏感。
+            IsTextSearchEnabled = false,
             ItemsSource = items,
             SelectedIndex = Math.Clamp(index, 0, items.Length - 1),
             Height = 32,
             Margin = new Thickness(0, 8, 0, 0),
             HorizontalAlignment = HorizontalAlignment.Left,
+            // 屏幕列表里可能是「1 · 主显示器 2560×1440」这种长串，宽度给足，
+            // 否则在第 5 页那种窄容器里会被压到看不见编号。
             MinWidth = 300,
+            MaxWidth = 420,
         };
 
         // 下拉展开层单独压深色：App.xaml 里换掉了主框模板，

@@ -47,6 +47,31 @@ public partial class App : Application
             return;
         }
 
+        // 体检：把环境、媒体会话、收件箱、配置一次性倒进日志目录里的文本文件。
+        // 别人的机器上"认不出播放器/通知不来"基本靠这个定位，比来回问快得多。
+        if (e.Args.Any(a => a.Equals("--diag", StringComparison.OrdinalIgnoreCase)))
+        {
+            Log.Initialize();
+            var store = new SettingsStore();
+            store.Load();
+            var path = Diagnostics.Run(store);
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe")
+                {
+                    Arguments = $"/select,\"{path}\"",
+                    UseShellExecute = true,
+                });
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"打开报告目录失败：{ex.Message}");
+            }
+
+            Shutdown(0);
+            return;
+        }
+
         // 单独打开收款码窗口：方便做桌面快捷方式 / 从 README 直接调起，
         // 也让我能单独验证这个窗口而不必先点进设置里的关于卡片。
         if (e.Args.Any(a => a.Equals("--sponsor", StringComparison.OrdinalIgnoreCase)))

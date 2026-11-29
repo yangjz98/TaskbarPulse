@@ -34,7 +34,7 @@ public sealed class SmtcMediaService : IMediaService
                 return Publish(MediaSnapshot.Empty);
             }
 
-            var session = manager.GetCurrentSession();
+            var session = PickSession(manager);
             if (session is null)
             {
                 _currentSessionId = string.Empty;
@@ -201,12 +201,107 @@ public sealed class SmtcMediaService : IMediaService
         try
         {
             var manager = await GetManagerAsync().ConfigureAwait(false);
-            return manager?.GetCurrentSession();
+            return manager is null ? null : PickSession(manager);
         }
         finally
         {
             _gate.Release();
         }
+    }
+
+    /// <summary>
+    /// 挑一个"该显示"的会话。
+    ///
+    /// 不能只用 <c>GetCurrentSession()</c>：它给的是**最近一次操作过的**会话。
+    /// 用户开着网易云听歌、又切到浏览器看视频时，当前会话会停在浏览器上，
+    /// 本地播放器就永远轮不到显示 —— 表现就是"网页里的能认出来，本地的认不出来"。
+    /// 所以这里优先要"正在播放"的那一个，其次才退回系统给的当前会话。
+    /// </summary>
+    private static GlobalSystemMediaTransportControlsSession? PickSession(
+        GlobalSystemMediaTransportControlsSessionManager manager)
+    {
+        GlobalSystemMediaTransportControlsSession? current = null;
+        GlobalSystemMediaTransportControlsSession? playing = null;
+
+        try
+        {
+            current = manager.GetCurrentSession();
+            foreach (var session in manager.GetSessions())
+            {
+                if (session is null)
+                {
+                    continue;
+                }
+
+                var info = session.GetPlaybackInfo();
+                var status = info?.PlaybackStatus;
+                if (status == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
+                {
+                    playing = session;
+                    break;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"枚举媒体会话失败：{ex.Message}");
+        }
+
+        return playing ?? current;
+    }
+
+    /// <summary>诊断用：把所有媒体会话的原始信息倒出来，方便在别人的机器上排查"认不出播放器"。</summary>
+    public static string DescribeSessions()
+    {
+        var builder = new StringBuilder();
+        try
+        {
+            var manager = GlobalSystemMediaTransportControlsSessionManager.RequestAsync().GetAwaiter().GetResult();
+            var sessions = manager.GetSessions();
+            builder.AppendLine($"媒体会话数：{sessions.Count}");
+            var chosen = PickSession(manager);
+            builder.AppendLine($"选中会话：{(chosen is null ? "(无)" : chosen.SourceAppUserModelId)}");
+            builder.AppendLine();
+
+            foreach (var session in sessions)
+            {
+                var id = session.SourceAppUserModelId;
+                var info = session.GetPlaybackInfo();
+                var timeline = session.GetTimelineProperties();
+                var title = "(读不到)";
+                var artist = string.Empty;
+                try
+                {
+                    var props = session.TryGetMediaPropertiesAsync().GetAwaiter().GetResult();
+                    title = props?.Title ?? string.Empty;
+                    artist = props?.Artist ?? string.Empty;
+                }
+                catch (Exception ex)
+                {
+                    title = $"(异常: {ex.Message})";
+                }
+
+                builder.AppendLine($"[{id}]");
+                builder.AppendLine($"  状态：{info?.PlaybackStatus}");
+                builder.AppendLine($"  标题：{title}");
+                builder.AppendLine($"  艺人：{artist}");
+                builder.AppendLine($"  时长：{timeline?.EndTime - timeline?.StartTime}");
+                builder.AppendLine($"  位置：{timeline?.Position}");
+                builder.AppendLine($"  可控制：播放/暂停={info?.Controls?.IsPlayPauseToggleEnabled} 下一个={info?.Controls?.IsNextEnabled} 上一个={info?.Controls?.IsPreviousEnabled}");
+                builder.AppendLine();
+            }
+
+            if (sessions.Count == 0)
+            {
+                builder.AppendLine("一个会话都没有：播放器没注册 SMTC，或者当前用户会话里没有正在播放的内容。");
+            }
+        }
+        catch (Exception ex)
+        {
+            builder.AppendLine($"枚举失败：{ex}");
+        }
+
+        return builder.ToString();
     }
 
     private static PlaybackStatus MapStatus(GlobalSystemMediaTransportControlsSessionPlaybackStatus status) => status switch

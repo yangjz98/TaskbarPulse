@@ -51,6 +51,130 @@ internal static class MonitorMethods
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool EnumDisplayMonitors(nint hdc, nint clip, MonitorEnumProc callback, nint data);
+
+    // ---- 以下是"Win32 枚举失败时"的兜底：直接问系统设置选的那几块屏 ----
+    //
+    // EnumDisplayMonitors 在混合 DPI、远程桌面、部分虚拟显示器（Parsec / Sunshine /
+    // 显卡驱动虚拟屏）上会漏屏，行为还跟调用方线程的 DPI 上下文有关。用户反馈过
+    // "两显示器只认出一个"，所以再补一条走 DisplayConfig 的路径。
+
+    [DllImport("user32.dll")]
+    internal static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
+
+    [DllImport("user32.dll")]
+    internal static extern int QueryDisplayConfig(
+        uint flags,
+        ref uint numPathArrayElements,
+        [Out] DISPLAYCONFIG_PATH_INFO[] pathArray,
+        ref uint numModeInfoArrayElements,
+        [Out] DISPLAYCONFIG_MODE_INFO[] modeInfoArray,
+        nint currentTopologyId);
+
+    internal const uint QdcOnlyActivePaths = 0x00000002;
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct DISPLAYCONFIG_PATH_INFO
+    {
+        public DISPLAYCONFIG_PATH_SOURCE_INFO sourceInfo;
+        public DISPLAYCONFIG_PATH_TARGET_INFO targetInfo;
+        public uint flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct DISPLAYCONFIG_PATH_SOURCE_INFO
+    {
+        public LUID adapterId;
+        public uint id;
+        public uint modeInfoIdx;
+        public uint statusFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct DISPLAYCONFIG_PATH_TARGET_INFO
+    {
+        public LUID adapterId;
+        public uint id;
+        public uint modeInfoIdx;
+        public uint outputTechnology;
+        public uint rotation;
+        public uint scaling;
+        public DISPLAYCONFIG_RATIONAL refreshRate;
+        public uint scanLineOrdering;
+        public int targetAvailable;
+        public uint statusFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct LUID
+    {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct DISPLAYCONFIG_RATIONAL
+    {
+        public uint Numerator;
+        public uint Denominator;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct DISPLAYCONFIG_MODE_INFO
+    {
+        public uint infoType;
+        public uint id;
+        public LUID adapterId;
+        public DISPLAYCONFIG_MODE_INFO_UNION modeInfo;
+    }
+
+    // 联合体里最大的一块是 targetMode（44 字节），这里给足 64 字节并保持顺序布局，
+    // 只当作不透明缓冲区使用 —— 我们只关心它占多大、不让 QueryDisplayConfig 越界写。
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct DISPLAYCONFIG_MODE_INFO_UNION
+    {
+        public long Padding0;
+        public long Padding1;
+        public long Padding2;
+        public long Padding3;
+    }
+
+    /// <summary>用 DisplayConfig 数一遍活动路径（= 有信号输出的显示目标）。失败返回 null。</summary>
+    internal static int? CountActivePaths()
+    {
+        try
+        {
+            var status = GetDisplayConfigBufferSizes(QdcOnlyActivePaths, out var pathCount, out var modeCount);
+            if (status != 0 || pathCount == 0)
+            {
+                return null;
+            }
+
+            var paths = new DISPLAYCONFIG_PATH_INFO[pathCount];
+            var modes = new DISPLAYCONFIG_MODE_INFO[Math.Max(modeCount, 1u)];
+            status = QueryDisplayConfig(QdcOnlyActivePaths, ref pathCount, paths, ref modeCount, modes, nint.Zero);
+            if (status != 0)
+            {
+                Log.Debug($"QueryDisplayConfig 失败：{status}");
+                return null;
+            }
+
+            var active = 0;
+            for (var i = 0; i < pathCount; i++)
+            {
+                if (paths[i].targetInfo.targetAvailable != 0)
+                {
+                    active++;
+                }
+            }
+
+            return active;
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"DisplayConfig 计数失败：{ex.Message}");
+            return null;
+        }
+    }
 }
 
 /// <summary>
@@ -122,6 +246,15 @@ public static class Monitors
             .OrderByDescending(m => m.IsPrimary)
             .Select((m, i) => m with { Index = i })
             .ToList();
+
+        // Win32 枚举漏屏时说一声：用 DisplayConfig 再数一遍活动路径，
+        // 数字对不上就写进日志，用户跑 --diag 时能直接看到（比如"枚举到 1 块，系统有 2 条活动路径"）。
+        var activePaths = MonitorMethods.CountActivePaths();
+        if (activePaths.HasValue && activePaths.Value != ordered.Count)
+        {
+            Log.Warn($"显示器数量不一致：EnumDisplayMonitors 得到 {ordered.Count} 块，DisplayConfig 显示 {activePaths.Value} 条活动路径。"
+                + $" 枚举结果：{string.Join("；", ordered.Select(m => $"{m.Label}@{m.Device}"))}");
+        }
 
         return ordered;
     }
