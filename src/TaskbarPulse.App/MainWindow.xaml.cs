@@ -592,6 +592,31 @@ public class MainWindow : Window
     /// 会在后台线程上被调用，所以一切都丢回 UI 线程。
     /// 依次：按来源过滤 → 去重 → 记进最近列表 → 更新角标 → 弹气泡。
     /// </summary>
+    /// <summary>
+    /// 进程内自测：完全走真实事件那条路，只是不经过收件箱文件。
+    ///
+    /// 设置里的「发送测试通知」优先调这个 —— 它是判断"到底是收件箱读不到，
+    /// 还是弹窗画不出来"的唯一可靠办法：如果这里能弹出，说明展示链路是好的，
+    /// 问题就在文件那一侧（目录权限、杀软拦截、生产者没写）。
+    /// </summary>
+    public void ShowTestNotification()
+    {
+        var evt = new AgentEvent
+        {
+            Source = "taskbarpulse",
+            SourceLabel = "TaskbarPulse",
+            Title = "测试通知",
+            Summary = "看到这条说明通知链路是通的",
+            Status = "success",
+            ProcessName = "TaskbarPulse",
+            WorkingDirectory = Environment.CurrentDirectory,
+            Timestamp = DateTimeOffset.Now,
+        };
+
+        Log.Info("进程内测试通知：开始走真实事件通道");
+        OnAgentEvent(null, evt);
+    }
+
     private void OnAgentEvent(object? sender, AgentEvent evt)
     {
         Dispatcher.BeginInvoke(() =>
@@ -602,9 +627,16 @@ public class MainWindow : Window
                 return;
             }
 
-            if (cfg.Sources is { Count: > 0 } &&
+            // 测试事件永远放行：它 source 是 taskbarpulse，而用户的 Sources 白名单里
+            // 只会有 dsh/chatgpt/doubao —— 之前「发送测试通知」点了没反应，
+            // 就是被这一层过滤挡掉了（连日志都没有，看起来像按钮坏了）。
+            var isTest = string.Equals(evt.Source, "taskbarpulse", StringComparison.OrdinalIgnoreCase);
+
+            if (!isTest &&
+                cfg.Sources is { Count: > 0 } &&
                 !cfg.Sources.Any(s => string.Equals(s, evt.Source, StringComparison.OrdinalIgnoreCase)))
             {
+                Log.Debug($"忽略不在白名单里的来源：{evt.Source}（当前允许 {string.Join("/", cfg.Sources)}）");
                 return;
             }
 
@@ -669,6 +701,22 @@ public class MainWindow : Window
 
         // Push 之后窗口已经有实际尺寸，这时再按任务栏所在边把气泡摆到面板旁边。
         _popup.PlaceNear(PopupAnchorRect(), _taskbar.Edge);
+
+        // 落位结果补记一笔：别人机器上"通知不出现"有一半是摆到了屏幕外，
+        // 光看"有没有触发"分不出来。放到 Background 优先级再读，拿到的才是最终值。
+        Dispatcher.BeginInvoke(
+            new Action(() =>
+            {
+                try
+                {
+                    Log.Debug($"气泡位置：左={_popup.Left:F0} 上={_popup.Top:F0} 宽={_popup.ActualWidth:F0} 高={_popup.ActualHeight:F0} 可见={_popup.IsVisible} 边={_taskbar.Edge}");
+                }
+                catch (Exception ex)
+                {
+                    Log.Debug($"读取气泡位置失败：{ex.Message}");
+                }
+            }),
+            System.Windows.Threading.DispatcherPriority.Background);
     }
 
     /// <summary>

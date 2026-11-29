@@ -2,7 +2,10 @@ using System.Runtime.InteropServices;
 
 namespace TaskbarPulse;
 
-[StructLayout(LayoutKind.Sequential)]
+// CharSet 必须显式写 Unicode：ByValTStr 在默认（Ansi）下只按 32 字节算，
+// 于是结构体大小变成 72 而不是 104，szDevice 会把宽字符当单字节读，
+// 结果只读到一个反斜杠、被 TrimStart 吃掉后变成空串 —— 诊断报告里 device= 一直是空的。
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
 internal struct MONITORINFOEXW
 {
     public int cbSize;

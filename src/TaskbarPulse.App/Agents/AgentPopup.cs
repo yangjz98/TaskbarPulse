@@ -77,6 +77,7 @@ public sealed class AgentNotice
         "chatgpt" or "gpt" or "codex" => "ChatGPT",
         "doubao" or "豆包" => "豆包",
         "claude" => "Claude",
+        "taskbarpulse" => "TaskbarPulse",
         _ => string.IsNullOrWhiteSpace(source) ? "AI 助手" : source,
     };
 

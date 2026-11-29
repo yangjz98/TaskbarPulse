@@ -18,6 +18,12 @@ public partial class App : Application
     private TrayIcon _tray = null!;
     private NavigateBridge? _bridge;
 
+    /// <summary>
+    /// 「发送测试通知」的进程内入口：由 App 在窗口创建后挂上，设置窗口调用。
+    /// 为空表示当前没有面板窗口（比如只有设置窗口的启动方式），调用方回落到写收件箱。
+    /// </summary>
+    internal static Action? TestNotificationHook { get; set; }
+
     /// <summary>单实例锁。第二个进程一拿到「已被占用」就退出。</summary>
     private Mutex? _instanceMutex;
 
@@ -123,6 +129,24 @@ public partial class App : Application
         }
 
         _window.Destroyed += OnPanelDestroyed;
+
+        // 设置窗口和面板在同一个进程里（单实例），所以「测试通知」可以直接
+        // 在进程内走一遍真实事件通道 —— 这条路径能跑通，就说明弹窗本身没问题，
+        // 剩下的只可能是收件箱文件那一侧。
+        TestNotificationHook = () => _window.ShowTestNotification();
+
+        // 命令行也能自测：`TaskbarPulse.exe --testnotify` 起一个面板并立刻弹一条通知。
+        // 排查「通知不显示」时比在设置里点按钮少一层变量（不依赖窗口位置、不依赖收件箱）。
+        if (e.Args.Any(a => a.Equals("--testnotify", StringComparison.OrdinalIgnoreCase)))
+        {
+            Dispatcher.BeginInvoke(
+                new Action(() =>
+                {
+                    Log.Info("命令行自测：弹一条测试通知");
+                    _window.ShowTestNotification();
+                }),
+                System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        }
 
         _tray = new TrayIcon(_window);
         _tray.Install();

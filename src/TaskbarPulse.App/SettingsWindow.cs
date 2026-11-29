@@ -505,6 +505,22 @@ public sealed class SettingsWindow : Window
         };
         testButton.Click += (_, _) =>
         {
+            // 优先走进程内通道：它和真实事件完全同一条路，只是不经过收件箱文件。
+            // 这样一次点击就能分清「弹窗画不出来」和「收件箱读不到」。
+            if (App.TestNotificationHook is { } hook)
+            {
+                try
+                {
+                    hook();
+                    testButton.Content = "已发送 ✓";
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"进程内测试通知失败：{ex.Message}");
+                }
+            }
+
             try
             {
                 var inbox = IOPath.Combine(

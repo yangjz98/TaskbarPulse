@@ -91,6 +91,31 @@ internal static class Diagnostics
             {
                 Line($"  {monitor.Label}  device={monitor.Device}  bounds=({monitor.Bounds.Left},{monitor.Bounds.Top})-({monitor.Bounds.Right},{monitor.Bounds.Bottom})  work=({monitor.WorkArea.Right - monitor.WorkArea.Left}x{monitor.WorkArea.Bottom - monitor.WorkArea.Top})");
             }
+
+            Line();
+            Line("虚拟屏 / 显示器数指标：");
+            Line($"  虚拟屏幕 {NativeMethods.GetSystemMetrics(78)}×{NativeMethods.GetSystemMetrics(79)}，SM_CMONITORS={NativeMethods.GetSystemMetrics(80)}");
+
+            Line();
+            Line("显卡输出：");
+            foreach (var line in MonitorQuery.DescribeAdapters())
+            {
+                Line($"  {line}");
+            }
+
+            Line();
+            Line("显卡：");
+            foreach (var line in MonitorQuery.DescribeVideoControllers())
+            {
+                Line($"  {line}");
+            }
+
+            Line();
+            Line("DisplayConfig 路径：");
+            foreach (var line in MonitorQuery.DescribeDisplayPaths())
+            {
+                Line($"  {line}");
+            }
         }
         catch (Exception ex)
         {

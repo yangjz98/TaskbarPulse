@@ -27,6 +27,8 @@
     <!-- 多源歌词（QQ/网易云/酷狗/LRCLIB 搜索 + LRC/QRC/KRC 解析 + 繁简转换），
          与 TaskbarLyrics 同源，避免自己重写每个平台的加密与匹配逻辑。 -->
     <PackageReference Include="Lyricify.Lyrics.Helper" Version="0.2.1" />
+    <!-- 诊断报告要列显卡与输出分辨率，WMI 是最省事的一路 -->
+    <PackageReference Include="System.Management" Version="9.0.0" />
   </ItemGroup>
 
   <ItemGroup>
