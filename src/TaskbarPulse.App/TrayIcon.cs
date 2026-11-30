@@ -41,6 +41,9 @@ public sealed class TrayIcon : IDisposable
                     case "logs":
                         OpenFolder(Log.Directory);
                         break;
+                    case "clear-notices":
+                        _window.ClearAgentNotices();
+                        break;
                     case "exit":
                         Application.Current.Shutdown();
                         break;
@@ -103,6 +106,7 @@ public sealed class TaskbarIcon : IDisposable
         _menu.Items.Add(new Forms.ToolStripSeparator());
         AddItem("设置…", "settings", onSelected);
         AddItem("打开日志目录", "logs", onSelected);
+        AddItem("清空 AI 通知", "clear-notices", onSelected);
         _menu.Items.Add(new Forms.ToolStripSeparator());
         AddItem("退出 TaskbarPulse", "exit", onSelected);
         _notifyIcon.ContextMenuStrip = _menu;

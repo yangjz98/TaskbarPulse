@@ -130,7 +130,20 @@ public sealed class AgentCardWindow : Window
             return;
         }
 
-        Close();
+        // 点条目跳转时别的窗口被激活，会先触发这里；如果卡片已经在关闭流程里，
+        // 再调一次 Close() 会抛「在窗口关闭期间，无法将可见性设置为可见…」——
+        // 实测日志 15:33:33 就炸过一次（被全局异常处理吃掉，但没必要留）。
+        if (!IsLoaded || !Dispatcher.HasShutdownStarted)
+        {
+            try
+            {
+                Close();
+            }
+            catch (InvalidOperationException)
+            {
+                // 正在关，忽略。
+            }
+        }
     }
 
     protected override void OnClosed(EventArgs e)
@@ -144,7 +157,7 @@ public sealed class AgentCardWindow : Window
     /// 重新构建卡片内容：上半部分列为助手，下半部分是最近完成通知。
     /// 每次弹出都重建，因为进程状态（开着/没开）随时会变。
     /// </summary>
-    public void Build(IReadOnlyList<AgentApp> apps, IReadOnlyList<AgentNotice> notices)
+    public void Build(IReadOnlyList<AgentApp> apps, IReadOnlyList<AgentNotice> notices, Action? onClear = null)
     {
         _root.Children.Clear();
         _root.Children.Add(_status);
@@ -160,7 +173,14 @@ public sealed class AgentCardWindow : Window
 
         if (notices.Count > 0)
         {
-            _root.Children.Add(SectionHeader("最近完成"));
+            if (onClear is not null)
+            {
+                _root.Children.Add(SectionHeaderWithAction("最近完成", "清空", onClear));
+            }
+            else
+            {
+                _root.Children.Add(SectionHeader("最近完成"));
+            }
             foreach (var notice in notices.Take(5))
             {
                 _root.Children.Add(BuildNoticeRow(notice));
@@ -176,6 +196,44 @@ public sealed class AgentCardWindow : Window
         Foreground = Fluent.Brush(Fluent.SubTextFor(_dark)),
         Margin = HeaderPadding,
     };
+
+    /// <summary>分组标题 + 右侧小动作按钮（现在只有「最近完成 → 清空」在用）。</summary>
+    private UIElement SectionHeaderWithAction(string text, string action, Action onAction)
+    {
+        var label = new TextBlock
+        {
+            Text = text,
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = Fluent.Brush(Fluent.SubTextFor(_dark)),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var button = new Button
+        {
+            Content = action,
+            FontSize = 11,
+            Focusable = false,
+            Cursor = Cursors.Hand,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(6, 2, 6, 2),
+            Template = BuildRowTemplate(),
+            Foreground = Fluent.Brush(Fluent.AccentFor(_dark)),
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = "清空全部通知记录",
+        };
+        button.Click += (_, _) => onAction();
+
+        var row = new Grid { Margin = HeaderPadding };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(label, 0);
+        Grid.SetColumn(button, 1);
+        row.Children.Add(label);
+        row.Children.Add(button);
+        return row;
+    }
 
     /// <summary>
     /// 助手的图标：优先用 exe 自带的应用图标（ChatGPT 的、豆包的、DSH 的），

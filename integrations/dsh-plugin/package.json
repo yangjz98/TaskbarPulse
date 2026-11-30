@@ -1,28 +1,28 @@
 {
   "name": "@local/taskbarpulse-notify",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "description": "把 DeepSeek Harness 每轮对话的完成情况推送到 TaskbarPulse 任务栏面板，并支持点通知跳回该对话。",
   "type": "module",
   "exports": {
     ".": "./index.js",
-    "./client": "./client.js"
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "index.js",
     "client.js",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md"
   ],
   "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
+    "bundle": { "patch": "./cordis.patch.yml" },
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": [
-        "@deepseek-ai/dsh-client-ui-workspace"
-      ]
+      "inject": ["@deepseek-ai/dsh-client-ui-workspace"]
     }
   }
 }

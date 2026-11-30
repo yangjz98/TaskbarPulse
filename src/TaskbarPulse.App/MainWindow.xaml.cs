@@ -97,6 +97,9 @@ public class MainWindow : Window
     private AgentPopup? _popup;
     private readonly ObservableCollection<AgentNotice> _notices = [];
     private readonly HashSet<string> _dedupe = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>_dedupe 是 HashSet，没有稳定的弹出顺序；另开一条插入队列好按最旧淘汰。</summary>
+    private readonly Queue<string> _dedupeOrder = new();
     private readonly Button _agentButton;
     /// <summary>助手入口的自绘图标（中心节点 + 三个卫星），换主题时要重画。</summary>
     private FrameworkElement _agentIcon;
@@ -644,11 +647,12 @@ public class MainWindow : Window
             {
                 return;
             }
+            _dedupeOrder.Enqueue(evt.DedupeKey);
 
             // 去重集合只留最近 200 条，避免长期运行越攒越多。
-            if (_dedupe.Count > 200)
+            while (_dedupeOrder.Count > 200)
             {
-                _dedupe.Clear();
+                _dedupe.Remove(_dedupeOrder.Dequeue());
             }
 
             Log.Info($"AI 完成事件：source={evt.Source} title={evt.Title} status={evt.Status}");
@@ -769,14 +773,37 @@ public class MainWindow : Window
         // 复用同一张卡，避免连点时开出好几个窗口。
         if (_agentCard is { IsShown: true })
         {
-            _agentCard.Build(apps, _notices);
+            _agentCard.Build(apps, _notices, ClearAgentNotices);
             _agentCard.PlaceNear(PanelScreenRect(), _taskbar.Edge);
             return;
         }
 
         _agentCard = new AgentCardWindow(SurfacesDark, () => _agentCard = null);
-        _agentCard.Build(apps, _notices);
+        _agentCard.Build(apps, _notices, ClearAgentNotices);
         _agentCard.ShowAtCard(PanelScreenRect(), _taskbar.Edge);
+    }
+
+    /// <summary>
+    /// 清空「最近完成」列表：只清内存里的通知与角标，不动设置、不动 inbox 里
+    /// 还没消费的事件文件（那些是即将展示的新消息，清掉反而丢通知）。
+    /// </summary>
+    public void ClearAgentNotices()
+    {
+        _notices.Clear();
+
+        // 只把「已清空」这件事记一次：清掉去重表后，同一批旧事件若被重复投递
+        // （生产者重启回放），会立刻把列表又填满。所以保留 dedupe，只清展示列表。
+        _unseenAgentEvents = 0;
+        UpdateAgentBadge();
+        Log.Info("已清空 AI 通知列表（来源白名单与设置保持不变）");
+        _popup?.FadeOut();
+
+        // 卡片如果开着，立刻重画成空状态，别等下次打开还挂着旧行。
+        if (_agentCard is { IsShown: true })
+        {
+            var apps = AgentHub.RefreshStatus(_settings.Agents.AgentVisibility);
+            _agentCard.Build(apps, _notices, ClearAgentNotices);
+        }
     }
 
     /// <summary>面板在屏幕上的矩形（物理像素），给各种浮层当锚点用。</summary>
@@ -1955,6 +1982,7 @@ public class MainWindow : Window
             .Separator()
             .Item("\uE72C", "立即重新停靠", () => RefreshTaskbar())
             .Item("\uE8B7", "打开数据目录", OpenDataDirectory)
+            .Item("\uE74D", "清空 AI 通知", ClearAgentNotices)
             .Separator()
             .Item("\uE7E8", "退出 TaskbarPulse", () => Application.Current.Shutdown());
 

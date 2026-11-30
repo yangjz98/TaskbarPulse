@@ -19,6 +19,37 @@
  * ERR_MODULE_NOT_FOUND；而 Cordis 只要看到 `Config` 就会调
  * `Config.validate(config)`，写成手写对象则报 `reading 'validate'`。
  * 所以这里不声明 Config，改为读环境变量（见下方 `readOptions`）。
+ *
+ * ── v0.4.1 修正（2026-11-30）──────────────────────────────────────────
+ * v0.4.0 监听的是 `ctx.on('session/event', (session, event) => …)`，但
+ * dsh-session 的 `commit()` 并不走 `ctx.emit`：它用
+ * `ctx.events.dispatch('emit', [carrier, 'session/event', session, event])`
+ * 先收集回调、再逐个直调，而 carrier 是 `scopeTarget(session)` 的**作用域
+ * 载体**——按设计，作用域标签在 `ctx.on(...)` 里注册的监听器（未打标）本来
+ * 就该收到，但实测这条路径在 DSH 桌面端一次也没投递成功。真正稳定的挂载点
+ * 是持久化服务自己用的那条：
+ *
+ *   ctx.inject(['sessions'], (c) => c.sessions.store 里的会话)
+ *   + `ctx.on('session/flush', (session) => …)`  ← SessionStore.flush() 的
+ *     契约原话：「Persistence is a plugin concern (subscribe to
+ *     session/event, drain on session/flush)」。
+ *
+ * 所以这里改成**双保险**：
+ *   1. 主路径：订阅 `session/flush`（每轮请求结束都会触发一次耐久检查点），
+ *      对比该会话 log 的最后一条 `turn/end` 与已投递过的 seq，只投递新的；
+ *   2. 兜底：每 `pollIntervalMs` 毫秒扫一遍 `ctx.sessions.list()`，同样按
+ *      seq 去重。即使某条 flush 被别的插件吞掉也不会漏通知。
+ *
+ * 每次投递都会在 `logTarget()` 指向的文件里追加一行，`--diag` 或用户
+ * 发现「没弹通知」时可直接看到是「插件没跑」还是「TaskbarPulse 没收到」。
+ *
+ * ── v0.4.2 修正（2026-11-30）──────────────────────────────────────────
+ * cordis 的 `events.dispatch('emit', [carrier, 'session/flush', session])`
+ * 是**从发起的 ctx 向上**收集已经注册的监听器；`SessionStore.flush()` 用的是
+ * store 自己那条注入过的 ctx（等于 sessions 服务的 fiber）。v0.4.1 没把
+ * `sessions` 放进 inject，插件 fiber 一旦跑在 store 下面，`session/flush`
+ * 就永远收不到（上一版漏通知的真实原因）。现在 inject 里带上 `sessions`，
+ * 保证插件 fiber 一定在 store 的监听范围内。
  */
 import fs from 'node:fs'
 import os from 'node:os'
@@ -26,8 +57,19 @@ import path from 'node:path'
 
 export const name = 'taskbarpulse-notify'
 
-/** 依赖的 Host 服务；缺任何一个插件就不激活，而不是抛错。 */
-export const inject = ['agents', 'sessionTitle']
+/**
+ * 依赖的 Host 服务；缺任何一个插件就不激活，而不是抛错。
+ *
+ * - `sessions` 由 `@deepseek-ai/dsh-session` 的 `SessionStore` 提供（服务名 `sessions`），
+ *   提供 `list()` / `get(id)` / `flush(session)`；
+ * - `sessionTitle` 由 `@deepseek-ai/dsh-session-title` 提供，`SessionTitleService.get(session)`
+ *   返回最新的折叠标题；
+ * - `agents` 由 `@deepseek-ai/dsh-agent-loop` 提供（`AgentLoop` 自己就 inject 了
+ *   `["agents","sessions","llm","tools","systemPrompt","sessionProjections"]`），
+ *   它发布 `agent/created` / `agent/disposed`，用来把子代理（workflow 里的每个成员
+ *   都是一条独立会话）排除掉，避免一轮 workflow 弹十几条通知。
+ */
+export const inject = ['agents', 'sessions', 'sessionTitle']
 
 /** 从环境变量读配置，全部可选，缺省即全开。 */
 function readOptions(config) {
@@ -48,6 +90,26 @@ function readOptions(config) {
       (typeof raw.inboxDirectory === 'string' && raw.inboxDirectory) ||
       env.TASKBARPULSE_INBOX ||
       path.join(env.LOCALAPPDATA ?? os.tmpdir(), 'TaskbarPulse', 'inbox'),
+    // 兜底轮询间隔；0 = 只用 session/flush。
+    pollIntervalMs: Number.isFinite(raw.pollIntervalMs) ? Math.max(0, raw.pollIntervalMs) : 5000,
+    // 投递日志（追加写）；留空则用 <inbox>\..\logs\plugin-notify.log。
+    logFile: typeof raw.logFile === 'string' ? raw.logFile : '',
+  }
+}
+
+/** 插件自己的投递日志路径。 */
+function logTarget(options) {
+  if (options.logFile) return options.logFile
+  return path.join(path.dirname(options.inboxDirectory), 'logs', 'plugin-notify.log')
+}
+
+/** 追加一行日志，永不抛错（日志失败不该影响对话）。 */
+function log(logFile, message) {
+  try {
+    fs.mkdirSync(path.dirname(logFile), { recursive: true })
+    fs.appendFileSync(logFile, `${new Date().toISOString()} ${message}\n`, 'utf8')
+  } catch {
+    /* 日志写不了就算了 */
   }
 }
 
@@ -60,8 +122,7 @@ function toWireEvent(info, options) {
     summary: info.summary,
     status: info.status,
     sessionId: info.sessionId,
-    // 指向这一轮具体对话的深链接。点通知时优先打开它 ——
-    // 只切 dsh 主窗口是定位不到「是哪一条对话」的，用户还得自己翻侧栏。
+    // 指向这一轮具体对话的深链接。点通知时优先打开它。
     link: deepLinkFor(info.sessionId, options),
     processName: 'DeepSeek Harness',
     workingDirectory: info.workingDirectory,
@@ -71,10 +132,6 @@ function toWireEvent(info, options) {
 
 /**
  * 生成 dsh 会话的深链接。
- *
- * 优先用调用方在 config 里给的模板（`sessionLinkTemplate`，
- * 支持 `{sessionId}` 占位符），这样可以适配将来 URL 方案变化。
- * 没配就用默认的 `dsh://session/<id>` —— dsh 桌面端注册了 `dsh` scheme。
  *
  * 注意 options 必须由调用方传进来：`apply()` 里的 `options` 是函数局部变量，
  * 直接引用会抛 ReferenceError（被 catch 吞掉后 link 永远是空串）。
@@ -122,45 +179,39 @@ function summaryOf(reason) {
   return kind
 }
 
+/** 从会话 log 里倒着找最后一条 `turn/end`（log 可能很长，最多回看 400 条）。 */
+function lastTurnEnd(session) {
+  const log = session?.log
+  if (!log || typeof log.length !== 'number') return undefined
+  const from = Math.max(0, log.length - 400)
+  for (let index = log.length - 1; index >= from; index -= 1) {
+    const event = log[index]
+    if (event?.type === 'turn/end') return event
+  }
+  return undefined
+}
+
 export function apply(ctx, rawConfig) {
   const options = readOptions(rawConfig)
   if (!options.enabled) return
   const inbox = options.inboxDirectory
+  const logFile = logTarget(options)
 
-  /** 会话级标题缓存，避免每轮都去折叠 log。 */
-  const titles = new WeakMap()
-  /** 子代理的收尾不该弹通知，记下来跳过。 */
-  const skipped = new WeakSet()
+  /** session → 已投递过的最后 turn/end seq，用来去重。 */
+  const delivered = new WeakMap()
 
-  ctx.on('agent/created', ({ agent }) => {
-    try {
-      const header = agent?.session?.header
-      const origin = header?.origin ?? header?.meta?.origin
-      if (origin === 'subagent') skipped.add(agent.session)
-    } catch {
-      /* 拿不到 header 就当作主会话处理 */
-    }
-  })
+  log(logFile, `plugin loaded; inbox=${inbox}`)
 
-  ctx.on('session/event', (session, event) => {
-    if (event.type === 'session/title') {
-      titles.set(session, event.data?.title)
-      return
-    }
-    if (event.type !== 'turn/end') return
-    if (skipped.has(session)) return
-
+  /** 把一条 turn/end 投递到收件箱。 */
+  function publish(session, event) {
     const status = statusOf(event.data?.reason)
     if (status === 'cancelled' && !options.notifyOnCancel) return
 
-    let title = titles.get(session)
-    if (!title) {
-      try {
-        title = ctx.sessionTitle.get(session)?.title
-      } catch {
-        /* 标题服务未就绪时回退到默认标题 */
-      }
-      if (title) titles.set(session, title)
+    let title = ''
+    try {
+      title = ctx.sessionTitle.get(session)?.title ?? ''
+    } catch {
+      /* 标题服务未就绪时回退到默认标题 */
     }
 
     const header = session.header
@@ -180,8 +231,49 @@ export function apply(ctx, rawConfig) {
       const temp = `${file}.tmp`
       fs.writeFileSync(temp, JSON.stringify({ producer: 'dsh', events: [toWireEvent(info, options)] }), 'utf8')
       fs.renameSync(temp, file)
+      log(logFile, `published seq=${event.seq} session=${info.sessionId} status=${status} title=${JSON.stringify(info.title)} -> ${path.basename(file)}`)
     } catch (error) {
-      ctx.logger?.warn?.(`TaskbarPulse 通知投递失败：${String(error)}`)
+      log(logFile, `publish FAILED seq=${event.seq} session=${String(session?.id)}: ${String(error)}`)
     }
+  }
+
+  /** 扫描一个会话，投递比上次更新的 turn/end。 */
+  function drain(session, why) {
+    try {
+      if (!session || typeof session !== 'object') return
+      const event = lastTurnEnd(session)
+      if (!event) return
+      if (delivered.get(session) === event.seq) return
+      delivered.set(session, event.seq)
+      publish(session, event)
+    } catch (error) {
+      log(logFile, `drain FAILED (${why}): ${String(error)}`)
+    }
+  }
+
+  // ── 主路径：耐久检查点。SessionStore.flush() 每轮结束都会调到这里。
+  ctx.on('session/flush', (session) => {
+    drain(session, 'session/flush')
   })
+
+  // ── 兜底：定时扫描所有活会话（flush 被吞 / 分支会话漏掉时仍能补上）。
+  if (options.pollIntervalMs > 0) {
+    const timer = setInterval(() => {
+      try {
+        for (const session of ctx.sessions?.list?.() ?? []) drain(session, 'poll')
+      } catch (error) {
+        log(logFile, `poll FAILED: ${String(error)}`)
+      }
+    }, options.pollIntervalMs)
+    // 让 DSH 能干净退出；Node 在 Cordis 里也可能没有 unref。
+    timer?.unref?.()
+    ctx.effect?.(() => () => clearInterval(timer), 'taskbarpulse-notify.poll')
+  }
+
+  // ── 启动时先把「已经结束但没通知过」的会话补一遍（插件热装/重启场景）。
+  try {
+    for (const session of ctx.sessions?.list?.() ?? []) drain(session, 'startup')
+  } catch {
+    /* 忽略 */
+  }
 }
