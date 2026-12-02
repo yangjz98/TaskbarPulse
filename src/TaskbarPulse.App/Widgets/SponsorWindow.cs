@@ -52,24 +52,17 @@ public sealed class SponsorWindow : Window
             Margin = new Thickness(0, 8, 0, 14),
         });
 
-        var image = new Image
+        // 二维码已经是裁干净的图（自带白底和静区），外面不再套白卡，
+        // 否则卡片边距一叠，码在窗口里的实际占比就变小、看着更糊。
+        stack.Children.Add(new Image
         {
             Source = LoadQrCode(),
-            Width = 220,
-            Height = 220,
+            Width = 240,
+            MaxHeight = 280,
             Stretch = Stretch.Uniform,
             HorizontalAlignment = HorizontalAlignment.Center,
             SnapsToDevicePixels = true,
             UseLayoutRounding = true,
-        };
-        System.Windows.Media.RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
-        stack.Children.Add(new Border
-        {
-            Background = Brushes.White,
-            CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(8),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Child = image,
         });
 
         stack.Children.Add(new TextBlock
@@ -111,7 +104,7 @@ public sealed class SponsorWindow : Window
     {
         try
         {
-            var resource = Application.GetResourceStream(new Uri("pack://application:,,,/Assets/sponsor-wechat.jpg"));
+            var resource = Application.GetResourceStream(new Uri("pack://application:,,,/Assets/sponsor-wechat.png"));
             if (resource is null)
             {
                 return null;
